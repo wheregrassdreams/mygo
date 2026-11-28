@@ -364,8 +364,10 @@ type engine struct {
 	// about them (Element.Touches).
 	touchIn fingerInput
 	hover   []uint64
-	// chain is a buffer for the elements under the pointer.
+	// chain is a buffer for the elements under the pointer, and tried the
+	// ones a wheel was already offered to.
 	chain       []uint64
+	tried       []uint64
 	pressed     *state
 	pressButton int
 	// pressClicks is the press's count of clicks, which its release

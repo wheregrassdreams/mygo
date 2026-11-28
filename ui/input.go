@@ -904,8 +904,38 @@ func (s *state) quietClick(mods Modifiers) {
 }
 
 func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool) {
-	chain := rt.appendHitChain(rt.chain[:0], rt.pointerX, rt.pointerY)
-	rt.chain = chain[:0]
+	// The wheel goes to the topmost element under the pointer that takes it.
+	// When that one takes nothing, as a sheet drawn over a list does, it is
+	// offered to what lies under the sheet, down to the scroll below it: a
+	// header floating above the cards must not swallow the wheel.
+	tried := rt.tried[:0]
+	for i := len(rt.hits) - 1; i >= 0; i-- {
+		h := &rt.hits[i]
+		if !rt.contains(h.st, h.r, rt.pointerX, rt.pointerY) {
+			continue
+		}
+		if containsID(tried, h.st.id) {
+			continue
+		}
+		tried = append(tried, h.st.id)
+		chain := rt.chain[:0]
+		for s := h.st; s != nil; s = rt.states[s.parent] {
+			chain = append(chain, s.id)
+			if s.parent == 0 {
+				break
+			}
+		}
+		if rt.scrollChain(chain, dx, dy, mods, precise, momentum) {
+			rt.tried, rt.chain = tried, chain[:0]
+			return
+		}
+	}
+	rt.tried = tried
+}
+
+// scrollChain offers the wheel to chain, an element and its ancestors,
+// innermost first, and reports whether one took it.
+func (rt *engine) scrollChain(chain []uint64, dx, dy float32, mods Modifiers, precise, momentum bool) bool {
 	// From the innermost element out, the first handling its input to
 	// take it: one whose handler leaves it passes it on, as it would
 	// without the handler, to the handlers around it, as an editor
@@ -915,7 +945,7 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 	ev := InputEvent{Kind: InputScroll, DX: dx, DY: dy, Mods: mods, Precise: precise, Momentum: momentum}
 	for _, id := range chain {
 		if s := rt.states[id]; s != nil && s.input != nil && s.flags&flagDisabled == 0 && rt.deliver(s, ev) {
-			return
+			return true
 		}
 	}
 	// Shift turns the wheel sideways: down is toward the end, which is
@@ -940,7 +970,7 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 			// A notch goes to the next place of a container that snaps.
 			if moved, took := rt.snapNotch(s, sx, sy); took {
 				if moved {
-					return
+					return true
 				}
 				continue
 			}
@@ -948,7 +978,7 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 		if glide {
 			if wheelMoves(s, sx, sy) {
 				rt.wheelScroll(s, sx, sy)
-				return
+				return true
 			}
 			continue
 		}
@@ -960,9 +990,19 @@ func (rt *engine) scroll(dx, dy float32, mods Modifiers, precise, momentum bool)
 				s.snap.scrolled(rt, s, snapSettle)
 			}
 			rt.requestFrame()
-			return
+			return true
 		}
 	}
+	return false
+}
+
+func containsID(ids []uint64, id uint64) bool {
+	for _, v := range ids {
+		if v == id {
+			return true
+		}
+	}
+	return false
 }
 
 // zoom gives a pinch to the element under the pointer that handles its
