@@ -737,7 +737,10 @@ type state struct {
 	// with what is inside it, what it painted last overlapped, so that it
 	// paints into the layer at once rather than flat first (checkFlat).
 	effectLayer *Canvas
-	grouped     bool
+	// blurLayer is the composite of a graded blur's levels, kept as
+	// effectLayer is.
+	blurLayer *Canvas
+	grouped   bool
 	// ink is what the element and those inside it painted into its layer
 	// in frame inkFrame, in its own space, and lastInk what they painted
 	// in a frame before (keepInk): the layer of a frame holds lastInk, as
