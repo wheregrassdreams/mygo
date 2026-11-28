@@ -214,3 +214,24 @@ func TestWheelReverseAtEnd(t *testing.T) {
 		t.Fatalf("the wheel did not turn back at the end: still at %v, want < 800", s.Y)
 	}
 }
+
+// TestWheelReachesScrollUnderASheet checks that a sheet drawn over a scroll,
+// as a header floats over a list, does not swallow the wheel: the wheel is
+// offered to what lies under it.
+func TestWheelReachesScrollUnderASheet(t *testing.T) {
+	var s ScrollState
+	tt := coreNewTester(func(c *context) {
+		coreBox(c).Fill().Children(func() {
+			coreScroll(c).Fill().TrackScroll(&s).Children(func() {
+				coreBox(c).Height(1000).Shrink(0)
+			})
+			coreBox(c).Absolute().Left(0).Right(0).Top(0).Height(80)
+		})
+	}, 200, 200)
+	tt.Move(100, 40)
+	tt.Wheel(100, 40, 0, 100)
+	tt.Advance(time.Second)
+	if s.Y != 100 {
+		t.Fatalf("a wheel over a sheet scrolled to %v, want 100", s.Y)
+	}
+}
