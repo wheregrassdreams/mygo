@@ -1050,8 +1050,10 @@ func ghostOf(e *node) *node {
 	st := *e.st
 	st.trec = nil
 	// Its layer too (effectLayer), as an element taking the state in its
-	// place paints into its own: a canvas shows one content a frame.
+	// place paints into its own: a canvas shows one content a frame. A
+	// graded blur's composite (blurLayer) is such a canvas.
 	st.effectLayer = nil
+	st.blurLayer = nil
 	// Its spans, and the styles they paint with, are its own: another
 	// element taking its state in its place, in this frame, made the
 	// state's its own already. A paragraph's spans are in a buffer of the
