@@ -371,6 +371,11 @@ type drawState struct {
 	// and the texture of the stops of its gradients (gpu.Builder.Stops).
 	instBufs [ringSize]id
 	instCaps [ringSize]int
+	// maskBufs hold the data of the frame's shader-evaluated clip masks
+	// (gpu.Builder.MaskParams), which the fragment function reads in
+	// buffer 3.
+	maskBufs [ringSize]id
+	maskCaps [ringSize]int
 	stops    [ringSize]texture
 	// pipes holds the pipeline of each batch built, 0 for none.
 	pipes []id
@@ -380,6 +385,8 @@ func (d *drawState) release() {
 	for i := range d.instBufs {
 		release(&d.instBufs[i])
 		d.instCaps[i] = 0
+		release(&d.maskBufs[i])
+		d.maskCaps[i] = 0
 		release(&d.stops[i].tex)
 		d.stops[i] = texture{}
 	}
@@ -1312,6 +1319,23 @@ func (r *Renderer) build(cb id, s *scene.Scene, d *drawState) (*scene.Scene, err
 		dst := unsafe.Slice((*gpu.Instance)(ptr(send(*instBuf, "contents"))), n)
 		copy(dst, d.b.Instances)
 	}
+	maskBuf := &d.maskBufs[r.inUse]
+	maskCap := &d.maskCaps[r.inUse]
+	if n := len(d.b.MaskParams); n > 0 {
+		bytes := n * 4
+		if bytes > *maskCap {
+			release(maskBuf)
+			capacity := max(bytes*3/2, 4096)
+			*maskBuf = send(r.device, "newBufferWithLength:options:", uintptr(capacity), 0) // shared storage
+			if *maskBuf == 0 {
+				*maskCap = 0
+				return nil, errors.New("metal: cannot create the clip mask buffer")
+			}
+			*maskCap = capacity
+		}
+		dst := unsafe.Slice((*float32)(ptr(send(*maskBuf, "contents"))), n)
+		copy(dst, d.b.MaskParams)
+	}
 	if err := r.fitBackdrop(&d.b); err != nil {
 		return nil, err
 	}
@@ -1370,6 +1394,7 @@ func (r *Renderer) drawBuilt(cb id, s *scene.Scene, target id, d *drawState, par
 	// [[instance_id]] includes. What a batch binds, it binds only when it
 	// changed since the last.
 	bindInstances(enc, instBuf)
+	bindMaskData(enc, d.maskBufs[r.inUse])
 	st := passState{pipe: r.cur.pipeline, image: r.empty, scissor: noScissor}
 	if part != nil && len(part.Rects) > 0 {
 		for _, a := range part.Rects {
@@ -1399,6 +1424,7 @@ func (r *Renderer) drawBuilt(cb id, s *scene.Scene, target id, d *drawState, par
 			}
 			msg2(enc, selSetFragmentTexture, r.cur.backdrop[0].tex, 3)
 			bindInstances(enc, instBuf)
+			bindMaskData(enc, d.maskBufs[r.inUse])
 			st = passState{pipe: r.cur.pipeline, image: r.empty, scissor: noScissor}
 		}
 		if want != st.pipe {
@@ -1464,6 +1490,14 @@ var noScissor = gpu.Scissor{Left: -1, Top: -1, Right: -1, Bottom: -1}
 func bindInstances(enc, buf id) {
 	send(enc, "setVertexBuffer:offset:atIndex:", buf, 0, 0)
 	send(enc, "setFragmentBuffer:offset:atIndex:", buf, 0, 0)
+}
+
+// bindMaskData binds the frame's shader-evaluated clip masks in buffer 3,
+// when it has any.
+func bindMaskData(enc, buf id) {
+	if buf != 0 {
+		send(enc, "setFragmentBuffer:offset:atIndex:", buf, 0, 3)
+	}
 }
 
 // maxBytes is the most setFragmentBytes takes; larger uniforms go in a

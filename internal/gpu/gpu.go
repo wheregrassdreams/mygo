@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/egoist/mygo/internal/scene"
@@ -53,7 +54,7 @@ func GoBytes(name string, b []byte) string {
 }
 
 // Instance is the data of one quad, in device pixels, as the shaders read
-// it: fourteen float4s.
+// it: fifteen float4s.
 type Instance struct {
 	// Rect is x, y, width, height; Radii the corners' radii (top-left,
 	// top-right, bottom-right, bottom-left), negative for continuous
@@ -91,19 +92,19 @@ type Instance struct {
 	// the clip rectangle cut by the shader, 1 a cached clip mask, 2 a hard
 	// clip over a masked one, 3 none, as the builder found the clip's
 	// rectangle to hold the whole quad with room for the antialiasing (see
-	// markFill), and 4 a clip mask the shader evaluates as linear gradients
-	// (see Mask).
+	// markFill), and 4 a clip mask the shader evaluates itself, in the
+	// fragment function, as a rounded clip's coverage times linear
+	// gradients' alphas (see Mask).
 	// Transform2 holds the projective row's g and h, the frame point of
 	// local (x, y) being Transform0's and Transform1's dot products with
 	// (x, y, 1) over g*x + h*y + 1, or g*x + h*y - 1 when Transform2.z is
 	// 1 (scene.Affine.Behind): shaders interpolate in perspective.
 	Transform0, Transform1, Transform2 [4]float32
-	// Mask, when Transform1.w is 4, holds the alphas at the endpoints of
-	// the two linear gradients the clip mask is made of: Clip holds the
-	// first's start and end points and ClipRadii the second's, in frame
-	// pixels, and the second's alphas are 1 when there is no second one
-	// (see shaderMaskOf). The fragment shader multiplies their alphas at
-	// the pixel, rounded to 8 bits as the CPU's clip mask is.
+	// Mask, when Transform1.w is 4, holds the place of the clip mask's
+	// data in Builder.MaskParams (see shaderMaskOf), in Mask[0]. The
+	// fragment shader multiplies the rounded clip's coverage and the
+	// gradients' alphas at the pixel, in the clips' order, rounded to 8
+	// bits as the CPU's clip mask is.
 	Mask [4]float32
 }
 
@@ -245,6 +246,12 @@ type Builder struct {
 	// Oklab. An instance painting with stops has the first's index and
 	// how many in Color2.
 	Stops []float32
+	// MaskParams holds the data of the clip masks the fragment shader
+	// evaluates (Instance.Transform1[3] 4), shaderMaskStride float4s each,
+	// at the place an instance's Mask[0] gives: a rounded clip's coverage
+	// and the alphas of up to two linear gradients, in the order the CPU
+	// multiplies them (see shaderMaskOf).
+	MaskParams []float32
 	// BlurredImage, unless nil, returns the texture of an image's area
 	// blurred as bk says (scene.ImageBlur), bk.Size() texels, rows going
 	// down, which the renderer computes before the frame's pass: the
@@ -295,9 +302,10 @@ type Builder struct {
 	GeneralFill, NoClipSkip bool
 	// ClipSkip enables the clip-coverage flag understood by the Metal shader.
 	ClipSkip bool
-	// ShaderMasks lets the shader evaluate a clip mask made of linear
-	// gradients over axis-aligned rectangles (see shaderMaskOf) in its
-	// fragment function, instead of sampling a mask rasterized on the CPU.
+	// ShaderMasks lets the shader evaluate a clip mask made of a rounded
+	// rectangle's coverage and linear gradients' alphas over axis-aligned
+	// rectangles (see shaderMaskOf) in its fragment function, instead of
+	// sampling a mask rasterized on the CPU.
 	ShaderMasks bool
 	// NoJoin keeps the batches of each class apart, however small (see
 	// joinLast), for tests and measurements that compare the two.
@@ -311,15 +319,24 @@ type Builder struct {
 	OpStart []int32
 	// Culled is how many ops the last Build left out as covered.
 	Culled, OpaqueCores int
-	fold                scene.TranslationFolder
-	opaque              bool
-	joinSmall           bool // whether the last batch joinLast saw covers few pixels
-	culled              []bool
-	plan                []cullInfo
-	planStack           []clip
-	split               bool
-	splitScissor        Scissor
-	stack               []clip
+	// Masks and MaskPixels count the clip masks rasterized on the CPU, and
+	// the pixels of their areas, since the builder was made: what a frame
+	// whose clips move pays to build them. MaskTime is how long the
+	// builder has spent rasterizing them. MaskSamples counts the instances
+	// drawn with one of those masks.
+	Masks        int
+	MaskPixels   int64
+	MaskTime     time.Duration
+	MaskSamples  int
+	fold         scene.TranslationFolder
+	opaque       bool
+	joinSmall    bool // whether the last batch joinLast saw covers few pixels
+	culled       []bool
+	plan         []cullInfo
+	planStack    []clip
+	split        bool
+	splitScissor Scissor
+	stack        []clip
 	// encloses tells, for each op of the scene, that it pushes a clip with
 	// an op or glyph inside it that a transform does more than move
 	// (scene.Reshaped).
@@ -448,11 +465,10 @@ type clip struct {
 	// maskTexture.
 	maskArea image.Rectangle
 	// shader tells that the fragment shader can evaluate the clip's mask
-	// (shaderMaskOf): shaderGrad are the shaderGradients it is made of,
-	// shaderN how many (see Instance.Mask).
-	shader  bool
-	shaderN int
-	shaderG [shaderMaskGradients]shaderGradient
+	// (shaderMaskOf), and shaderMask is its data's place in
+	// Builder.MaskParams (see Instance.Mask).
+	shader     bool
+	shaderMask int
 }
 
 // pushed returns the clip that op (an OpPushClip) of s makes within top,
@@ -498,6 +514,7 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 	b.Batches = b.Batches[:0]
 	b.Backdrops = b.Backdrops[:0]
 	b.Stops = b.Stops[:0]
+	b.MaskParams = b.MaskParams[:0]
 	b.OpaqueCores = 0
 	b.joinSmall = false
 	everything := scene.Rect{X: -1e6, Y: -1e6, W: 2e6, H: 2e6}
@@ -520,7 +537,9 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 			}
 			b.clipShapes = append(b.clipShapes, c.shape)
 			if b.ShaderMasks && c.masked {
-				c.shaderG, c.shaderN, c.shader = shaderMaskOf(b.clipShapes, c.scissor)
+				if i, ok := b.shaderMaskOf(b.clipShapes, c.scissor); ok {
+					c.shader, c.shaderMask = true, i
+				}
 			}
 			b.stack = append(b.stack, c)
 		case scene.OpPopClip:
