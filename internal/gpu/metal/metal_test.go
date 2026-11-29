@@ -817,6 +817,9 @@ func TestMatchesTheUpstreamShader(t *testing.T) {
 	}
 	defer ref.Release()
 	ref.source = upstreamShader
+	// The upstream shader does not evaluate a clip mask in its fragment
+	// function: the builder must not ask it to (see gpu.Builder.ShaderMasks).
+	ref.b.ShaderMasks = false
 	ref.b.Opaque, ref.b.NoCull, ref.b.NoShadowSplit, ref.b.NoRingSplit, ref.b.NoClasses, ref.b.NoClipSkip = false, true, true, true, true, true
 	for _, wide := range []bool{false, true} {
 		if wide && !(r.SetWide(true) && ref.SetWide(true)) {
@@ -831,6 +834,59 @@ func TestMatchesTheUpstreamShader(t *testing.T) {
 			if d := differing(got, want); d != 0 {
 				t.Errorf("%s wide=%v: %d bytes differ from the upstream shader", c.Name, wide, d)
 			}
+		}
+	}
+}
+
+// TestShaderLinearClipMasksDrawTheSamePixels draws a scene of the masks the
+// builder evaluates in the fragment shader (the scroll body's edge fade, a
+// card preview's fade, and both nested) as the CPU-rasterized masks the
+// renderer drew before, and requires the same bytes: the shader computes
+// the mask's alpha and its 8-bit level as raster.ClipMask does.
+func TestShaderLinearClipMasksDrawTheSamePixels(t *testing.T) {
+	r, err := newRenderer()
+	if err != nil {
+		unavailable(t, err)
+	}
+	defer r.Release()
+	for _, c := range []struct {
+		name string
+		s    *scene.Scene
+		none bool // whether every mask of the scene can be evaluated
+	}{
+		{"shader masks", gputest.ShaderMaskScene(), true},
+		{"masked clips", gputest.MaskedClipScene(), false},
+	} {
+		// Masks counts every mask the builder rasterized since it was
+		// made, so each frame's are the difference.
+		r.b.ShaderMasks = false
+		before := r.b.Masks
+		want := renderRaw(t, r, c.s, false)
+		rasterized := r.b.Masks - before
+		r.b.ShaderMasks = true
+		before = r.b.Masks
+		got := renderRaw(t, r, c.s, false)
+		shader := r.b.Masks - before
+		if d := differing(got, want); d != 0 {
+			t.Errorf("%s: %d bytes differ from the rasterized masks", c.name, d)
+		}
+		if rasterized == 0 {
+			t.Errorf("%s: no mask was rasterized to compare", c.name)
+		}
+		if c.none && shader != 0 {
+			t.Errorf("%s: %d masks still rasterized, want none", c.name, shader)
+		}
+		if shader >= rasterized {
+			t.Errorf("%s: %d masks rasterized with the shader path, %d without", c.name, shader, rasterized)
+		}
+		evaluated := 0
+		for i := range r.b.Instances {
+			if r.b.Instances[i].Transform1[3] == 4 {
+				evaluated++
+			}
+		}
+		if evaluated == 0 {
+			t.Errorf("%s: no instance evaluated its mask in the shader", c.name)
 		}
 	}
 }
