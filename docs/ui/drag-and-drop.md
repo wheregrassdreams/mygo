@@ -42,6 +42,26 @@ if task, ok := ui.Drop[*Task](done); ok {
 `Dragging` reports that an element is dragging its value, to dim it where
 it was.
 
+`Context.Drag` answers, from anywhere in the view, that a drag is in
+flight and what it carries, for what is neither its source nor a target,
+as a trash target that shows while something is dragged:
+
+```go
+if _, dragging := c.Drag(); dragging {
+	app.showTrash = true
+}
+```
+
+It answers no value before the press moves as far as starts a drag, and
+once the drag is let go or given up. A native drag, from this window
+(`DragData`) or from another app over it, answers true, carrying no value
+unless its source dragged one too.
+
+While a value is dragged, the pointer shows what lies under it rather
+than the source's cursor: a zone taking the value shows the zone's own
+`Cursor`, and one refusing it, or none taking it, shows
+`CursorNotAllowed`, unless the refusing zone sets a cursor of its own.
+
 `DragMissed` reports, in the frame after, that the value was let go over
 no element taking it, and where, in the window's coordinates: outside the
 window when it was let go past its edge, as to tear a tab out into a
