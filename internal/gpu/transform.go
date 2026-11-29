@@ -3,6 +3,7 @@ package gpu
 import (
 	"cmp"
 	"image"
+	"math"
 	"slices"
 
 	"github.com/egoist/mygo/internal/raster"
@@ -51,6 +52,15 @@ func (b *Builder) prepare(in *Instance, m scene.Affine, c *clip) bool {
 	if !c.masked {
 		return true
 	}
+	if c.shader {
+		// The fragment shader evaluates the mask's linear gradients where
+		// the clips around them let the whole scissor through
+		// (shaderMaskOf), rounding their product to 8 bits as
+		// raster.ClipMask does: the pixels are the ones the mask texture
+		// gave, without rasterizing it.
+		b.shaderMask(in, c)
+		return true
+	}
 	// A hard clip sharing the drawing's coordinates is cheap to evaluate in
 	// the fragment shader. Keep the rounded ancestor's mask stationary even
 	// when a text input or custom clipped drawing moves within it. Drawing
@@ -87,6 +97,104 @@ func (b *Builder) prepare(in *Instance, m scene.Affine, c *clip) bool {
 	in.ClipRadii = [4]float32{}
 	in.Transform1[3] = 1
 	return true
+}
+
+// shaderMaskGradients is how many linear gradients a clip mask the
+// fragment shader evaluates holds (Instance.Mask, Clip and ClipRadii).
+const shaderMaskGradients = 2
+
+// shaderGradient is one linear gradient a clip mask is made of, as the
+// fragment shader evaluates it: its start and end points in frame pixels,
+// and the alphas at them.
+type shaderGradient struct {
+	x0, y0, x1, y1 float32
+	a0, a1         float32
+}
+
+// shaderMaskOf returns the gradients of the clip mask of shapes, whose
+// innermost clip's scissor rectangle is sc, when the fragment shader can
+// evaluate the mask instead of the CPU rasterizing it: the mask is then
+// the product of the gradients' alphas, the 8-bit values raster.ClipMask
+// writes. That needs every clip to be an axis-aligned whole-pixel
+// rectangle, rounded or not, that the scissor lies whole in, except at
+// most shaderMaskGradients of them, which are linear gradients without
+// radii, and whose rectangles the scissor also lies in: the scissor then
+// cuts the gradients' rectangles, the other clips leave every pixel of it
+// whole, and the gradients' alphas alone shape the mask.
+//
+// The gradients run along an axis, and their alphas at their ends are 0 or
+// 1, so that the shader computes exactly what the painter does, without a
+// mix's rounding: its alpha is the gradient's t, or one less it.
+func shaderMaskOf(shapes []scene.ClipShape, sc Scissor) (g [shaderMaskGradients]shaderGradient, n int, ok bool) {
+	if sc.Empty() {
+		return g, 0, false
+	}
+	// The pixel centers at the scissor's corners, its sides' middles and
+	// its middle: a clip covers the whole scissor when it covers those,
+	// the region it covers whole being convex.
+	mx, my := (float32(sc.Left)+float32(sc.Right))/2, (float32(sc.Top)+float32(sc.Bottom))/2
+	corner := [9][2]float32{
+		{float32(sc.Left) + 0.5, float32(sc.Top) + 0.5},
+		{float32(sc.Right) - 0.5, float32(sc.Top) + 0.5},
+		{float32(sc.Right) - 0.5, float32(sc.Bottom) - 0.5},
+		{float32(sc.Left) + 0.5, float32(sc.Bottom) - 0.5},
+		{mx, float32(sc.Top) + 0.5},
+		{float32(sc.Right) - 0.5, my},
+		{mx, float32(sc.Bottom) - 0.5},
+		{float32(sc.Left) + 0.5, my},
+		{mx, my},
+	}
+	for i := range shapes {
+		s := &shapes[i]
+		if s.Transform.Set || s.Mask != nil {
+			return g, 0, false
+		}
+		if s.Paint == scene.PaintSolid {
+			for _, p := range corner {
+				if c, ok := raster.ShapeCoverage(s, p[0], p[1]); !ok || c != 1 {
+					return g, 0, false
+				}
+			}
+			continue
+		}
+		if s.Paint != scene.PaintLinear || s.Radii != [4]float32{} || n == len(g) ||
+			!wholeRect(s.Rect) || !holdsRect(sc, s.Rect) ||
+			(s.Gradient[0] != s.Gradient[2] && s.Gradient[1] != s.Gradient[3]) ||
+			(s.Color.A != 0 && s.Color.A != 255) || (s.Color2.A != 0 && s.Color2.A != 255) {
+			return g, 0, false
+		}
+		g[n] = shaderGradient{x0: s.Gradient[0], y0: s.Gradient[1], x1: s.Gradient[2], y1: s.Gradient[3],
+			a0: float32(s.Color.A) / 255, a1: float32(s.Color2.A) / 255}
+		n++
+	}
+	return g, n, n > 0
+}
+
+// shaderMask sets in to draw with the clip mask of c evaluated by the
+// fragment shader (Transform1.w 4): its gradients' points in Clip and
+// ClipRadii, and the alphas at their endpoints in Mask, 1 for the second
+// gradient when there is only one.
+func (b *Builder) shaderMask(in *Instance, c *clip) {
+	g0, g1 := &c.shaderG[0], &c.shaderG[1]
+	in.Transform1[3] = 4
+	in.Clip = [4]float32{g0.x0, g0.y0, g0.x1, g0.y1}
+	in.ClipRadii = [4]float32{g1.x0, g1.y0, g1.x1, g1.y1}
+	in.Mask = [4]float32{g0.a0, g0.a1, 1, 1}
+	if c.shaderN > 1 {
+		in.Mask[2], in.Mask[3] = g1.a0, g1.a1
+	}
+}
+
+// wholeRect reports whether r's sides lie on whole frame pixels.
+func wholeRect(r scene.Rect) bool {
+	whole := func(v float32) bool { return v == float32(math.Trunc(float64(v))) }
+	return whole(r.X) && whole(r.Y) && whole(r.W) && whole(r.H)
+}
+
+// holdsRect reports whether the whole-pixel rectangle r holds every pixel
+// of the scissor rectangle sc.
+func holdsRect(sc Scissor, r scene.Rect) bool {
+	return sc.Left >= int32(r.X) && sc.Top >= int32(r.Y) && sc.Right <= int32(r.X+r.W) && sc.Bottom <= int32(r.Y+r.H)
 }
 
 func (b *Builder) clipTexture(c *clip, shapes []scene.ClipShape) uintptr {

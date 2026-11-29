@@ -52,7 +52,7 @@ func GoBytes(name string, b []byte) string {
 }
 
 // Instance is the data of one quad, in device pixels, as the shaders read
-// it: thirteen float4s.
+// it: fourteen float4s.
 type Instance struct {
 	// Rect is x, y, width, height; Radii the corners' radii (top-left,
 	// top-right, bottom-right, bottom-left), negative for continuous
@@ -88,14 +88,22 @@ type Instance struct {
 	// Transform rows map local pixels to the frame. Transform0.w enables
 	// transformed antialiasing, Transform1.w selects how the clip applies: 0
 	// the clip rectangle cut by the shader, 1 a cached clip mask, 2 a hard
-	// clip over a masked one, and 3 none, as the builder found the clip's
+	// clip over a masked one, 3 none, as the builder found the clip's
 	// rectangle to hold the whole quad with room for the antialiasing (see
-	// markFill): the shaders then skip computing it.
+	// markFill), and 4 a clip mask the shader evaluates as linear gradients
+	// (see Mask).
 	// Transform2 holds the projective row's g and h, the frame point of
 	// local (x, y) being Transform0's and Transform1's dot products with
 	// (x, y, 1) over g*x + h*y + 1, or g*x + h*y - 1 when Transform2.z is
 	// 1 (scene.Affine.Behind): shaders interpolate in perspective.
 	Transform0, Transform1, Transform2 [4]float32
+	// Mask, when Transform1.w is 4, holds the alphas at the endpoints of
+	// the two linear gradients the clip mask is made of: Clip holds the
+	// first's start and end points and ClipRadii the second's, in frame
+	// pixels, and the second's alphas are 1 when there is no second one
+	// (see shaderMaskOf). The fragment shader multiplies their alphas at
+	// the pixel, rounded to 8 bits as the CPU's clip mask is.
+	Mask [4]float32
 }
 
 // BackdropImage is the image of a shader of package ui/shader that holds
@@ -278,6 +286,10 @@ type Builder struct {
 	GeneralFill, NoClipSkip bool
 	// ClipSkip enables the clip-coverage flag understood by the Metal shader.
 	ClipSkip bool
+	// ShaderMasks lets the shader evaluate a clip mask made of linear
+	// gradients over axis-aligned rectangles (see shaderMaskOf) in its
+	// fragment function, instead of sampling a mask rasterized on the CPU.
+	ShaderMasks bool
 	// NoJoin keeps the batches of each class apart, however small (see
 	// joinLast), for tests and measurements that compare the two.
 	NoJoin bool
@@ -408,6 +420,12 @@ type clip struct {
 	// maskArea are the frame pixels the clip's mask covers, with
 	// maskTexture.
 	maskArea image.Rectangle
+	// shader tells that the fragment shader can evaluate the clip's mask
+	// (shaderMaskOf): shaderGrad are the shaderGradients it is made of,
+	// shaderN how many (see Instance.Mask).
+	shader  bool
+	shaderN int
+	shaderG [shaderMaskGradients]shaderGradient
 }
 
 // pushed returns the clip that op (an OpPushClip) of s makes within top,
@@ -474,6 +492,9 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 				b.maskUsed++
 			}
 			b.clipShapes = append(b.clipShapes, c.shape)
+			if b.ShaderMasks && c.masked {
+				c.shaderG, c.shaderN, c.shader = shaderMaskOf(b.clipShapes, c.scissor)
+			}
 			b.stack = append(b.stack, c)
 		case scene.OpPopClip:
 			if len(b.stack) > 1 {

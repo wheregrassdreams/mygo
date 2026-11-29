@@ -553,6 +553,7 @@ func newRenderer() (r *Renderer, err error) {
 	r.ages.Forget = func(tex uintptr) { release(&tex) }
 	r.b.Classes = true
 	r.b.Opaque = true // Metal's GPUs discard what opaque cores cover
+	r.b.ShaderMasks = true
 	r.formats = [2]formatState{{format: pixelFormatBGRA8Unorm}, {format: pixelFormatRGBA16Float}}
 	r.cur = &r.formats[0]
 	pool(func() { err = r.init() })
@@ -1133,6 +1134,7 @@ func (r *Renderer) drawCanvas(cb id, c *scene.Image) error {
 	cs.Width, cs.Height = c.W, c.H
 	t.b.Wide = false
 	t.b.Opaque, t.b.Classes = r.b.Opaque, r.b.Classes
+	t.b.ShaderMasks = r.b.ShaderMasks
 	t.b.NoCull, t.b.NoShadowSplit, t.b.NoRingSplit, t.b.NoCornerSplit = r.b.NoCull, r.b.NoShadowSplit, r.b.NoRingSplit, r.b.NoCornerSplit
 	t.b.NoClasses, t.b.GeneralClasses = r.b.NoClasses, r.b.GeneralClasses
 	t.b.GeneralFill, t.b.NoClipSkip = r.b.GeneralFill, r.b.NoClipSkip
@@ -1863,6 +1865,7 @@ func (r *Renderer) releaseTextures() {
 	r.b.Release()
 	r.b.Classes = true
 	r.b.Opaque = true // Release empties the builder
+	r.b.ShaderMasks = true
 }
 
 // trimAfter is how long a window draws nothing before its spare drawables
