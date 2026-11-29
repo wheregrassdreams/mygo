@@ -76,6 +76,25 @@ func (e *node) DragMissed() (Point, bool) {
 	return Point{e.st.missX, e.st.missY}, true
 }
 
+// Drag returns the value a value drag in flight carries (Element.Drag),
+// for a view that has to react to a drag it is neither the source nor a
+// target of, as a trash target that shows while something is dragged: ok
+// is false before the press moves as far as starts a drag, and once the
+// drag is let go or given up. A native drag, from this window (DragData) or
+// from another app over it, answers true, carrying no value unless its
+// source dragged one too.
+func (c *Context) Drag() (value any, ok bool) {
+	rt := c.runtime()
+	if rt == nil {
+		return nil, false
+	}
+	if d := rt.drag; d != nil && !d.canceled {
+		return d.value, true
+	}
+	// A file dragged from another app is over the window.
+	return nil, rt.incoming != nil
+}
+
 // Dragging reports whether the element is dragging its value (Drag), or
 // the pointer is dragging the element (Draggable).
 func (e *node) Dragging() bool {

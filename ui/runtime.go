@@ -477,9 +477,12 @@ type engine struct {
 		base  int
 	}
 	// drag is the value being dragged within the window.
-	drag        *valueDrag
-	incoming    *platform.DataDragEvent
-	dataOver    uint64
+	drag     *valueDrag
+	incoming *platform.DataDragEvent
+	dataOver uint64
+	// dragChain is hitChain's scratch while a value drag resolves the
+	// cursor under the pointer (dragCursor).
+	dragChain   []uint64
 	closed      bool
 	closing     bool // the window closed during a frame, which closes the engine as it ends
 	dropFormats []transfer.Format
@@ -1566,7 +1569,9 @@ func intersect(a, b Rect) Rect {
 // takes clicks, whose own cursor is the default unless it sets one, so a
 // button in a text field shows no I-beam. A scroll bar's track, and the
 // thumb being dragged wherever the pointer goes, show the default, not
-// the cursor of the text under the bar.
+// the cursor of the text under the bar. While a value is dragged, the
+// element under the pointer tells whether it takes it (dragCursor), the
+// hover still being the source's.
 func (rt *engine) updateCursor() {
 	if dragging := rt.scrollDrag.st; dragging != nil && dragging.hideScrollbars {
 		rt.scrollDrag.st = nil
@@ -1580,6 +1585,10 @@ func (rt *engine) updateCursor() {
 	c := CursorDefault
 	switch {
 	case rt.scrollDrag.st != nil:
+	case rt.drag != nil && !rt.drag.canceled && !rt.drag.native:
+		// The hover stays the source's while pressed, so the element under
+		// the pointer decides whether it would take the value.
+		c = rt.dragCursor(rt.drag.value)
 	case rt.pressed != nil && rt.pressed.cursor != 0:
 		c = rt.pressed.cursor - 1
 	case slices.ContainsFunc(rt.hover, rt.overScrollbar):
@@ -1603,6 +1612,35 @@ func (rt *engine) updateCursor() {
 		rt.cursor = c
 		rt.host.setCursor(c)
 	}
+}
+
+// dragCursor returns the cursor of the element under the pointer while a
+// value drag is in flight: a zone taking the value shows its own cursor,
+// or the default, and one refusing it, or no zone taking it, shows the
+// not-allowed one, unless the refusing zone sets a cursor of its own.
+func (rt *engine) dragCursor(value any) Cursor {
+	chain := rt.appendHitChain(rt.dragChain[:0], rt.pointerX, rt.pointerY)
+	rt.dragChain = chain[:0]
+	var refused *state
+	for _, id := range chain {
+		s := rt.states[id]
+		if s == nil || s.flags&flagValueDrop == 0 {
+			continue
+		}
+		if s.flags&flagDisabled == 0 && s.accepts != nil && s.accepts(value) {
+			if s.cursor != 0 {
+				return s.cursor - 1
+			}
+			return CursorDefault
+		}
+		if refused == nil {
+			refused = s
+		}
+	}
+	if refused != nil && refused.cursor != 0 {
+		return refused.cursor - 1
+	}
+	return CursorNotAllowed
 }
 
 // overScrollbar reports whether the pointer is over the track of a scroll
