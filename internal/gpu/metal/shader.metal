@@ -53,6 +53,7 @@ struct Inst {
 	float4 params;				   // kind, dashed or grayscale, sigma or paint, opacity
 	float4 transform0, transform1; // local-to-frame rows, AA and clip-mask flags
 	float4 transform2;             // the projective row's g and h, and 1 where its constant is -1
+	float4 mask;                   // a shader-evaluated clip mask's endpoint alphas
 };
 
 // The color and, for dual-source blending, the source's alpha of each
@@ -345,7 +346,34 @@ float localCoverage(float2 p, float4 rect, float4 radii, float affine, Frame fr)
 		}
 	return n / 16.0f;
 }
+// maskAlpha returns the alpha of a linear gradient clip mask at p, whose
+// start and end points are g0 and g1, at the alphas c0 and c1, as
+// internal/raster's painter computes it: where p lies along the gradient,
+// clamped, and the alphas mixed there.
+float maskAlpha(float2 p, float2 g0, float2 g1, float c0, float c1) {
+	float2 d = g1 - g0;
+	float t = 0.0f;
+	float l = d.x * d.x + d.y * d.y;
+	if (l > 0.0f)
+		t = saturate(precise::divide((p.x - g0.x) * d.x + (p.y - g0.y) * d.y, max(l, 0.0001f)));
+	return c0 * (1.0f - t) + c1 * t;
+}
+
 float clipCoverage(VSOut v, Inst i, texture2d<float> mask, sampler samp) {
+	if (i.transform1.w > 3.5f) {
+		// A clip mask the builder found to be linear gradients over the
+		// scissor rectangle, which the clips around them leave whole (see
+		// gpu.shaderMaskOf): its alpha at this pixel is the product of the
+		// gradients' alphas there, rounded to 8 bits as the mask the CPU
+		// rasterizes is.
+		float2 p = v.pos.xy;
+		float a = maskAlpha(p, i.clip.xy, i.clip.zw, i.mask.x, i.mask.y);
+		a *= maskAlpha(p, i.clipRadii.xy, i.clipRadii.zw, i.mask.z, i.mask.w);
+		// The 8-bit alpha of a mask texture: half up, as the CPU's
+		// rasterizer writes it, and the float a unorm texel turns into.
+		float a8 = round(saturate(a) * 255.0f);
+		return precise::divide(a8, 255.0f);
+	}
 	if (i.transform1.w > 2.5f)
 		return 1.0f; // the builder found the clip's rectangle to hold the whole quad
 	Frame fr = frameOf(v, i);

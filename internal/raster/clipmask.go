@@ -145,6 +145,18 @@ func fillAlpha(pix []byte, a byte) {
 	}
 }
 
+// ShapeCoverage returns how much of the frame pixel centered at (x, y) the
+// clip shape covers, as ClipMask computes it, and false for a shape whose
+// coverage is in the clip's own coordinates (a transformed one) or that a
+// gradient or an image masks.
+func ShapeCoverage(c *scene.ClipShape, x, y float32) (cov float32, ok bool) {
+	if c.Transform.Set || c.Masks() {
+		return 0, false
+	}
+	s := newShape(c.Rect, scene.Corners(c.Rect, c.Radii, c.Continuous))
+	return coverage(&s, x, y), true
+}
+
 // clipMasking is what masks a clip besides its rounded rectangle
 // (scene.ClipShape.Masks): the alpha of a gradient, and of an image.
 type clipMasking struct {
