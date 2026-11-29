@@ -946,17 +946,31 @@ func TestMatchesTheUpstreamShader(t *testing.T) {
 	}
 }
 
-// TestShaderLinearClipMasksDrawTheSamePixels draws a scene of the masks the
-// builder evaluates in the fragment shader (the scroll body's edge fade, a
-// card preview's fade, and both nested) as the CPU-rasterized masks the
-// renderer drew before, and requires the same bytes: the shader computes
-// the mask's alpha and its 8-bit level as raster.ClipMask does.
-func TestShaderLinearClipMasksDrawTheSamePixels(t *testing.T) {
-	r, err := newRenderer()
-	if err != nil {
-		unavailable(t, err)
+// TestShaderClipMasksDrawTheSamePixels draws a scene of the masks the
+// builder evaluates in the fragment shader (a scroll body's edge fade, a
+// card preview's fade, the two nested, rounded clips whose corners reach
+// the scissor, and the empty state's gradient of stops) as the CPU
+// rasterized masks the renderer drew before, and requires the same bytes:
+// the shader computes each mask's alpha and its 8-bit level as
+// raster.ClipMask does. The shader path must rasterize none of them.
+func TestShaderClipMasksDrawTheSamePixels(t *testing.T) {
+	// A renderer each way, so neither finds the other's masks cached:
+	// what the shader path rasterizes is what it needs.
+	render := func(s *scene.Scene, shader bool) (pix []byte, masks, samples, evaluated int) {
+		r, err := newRenderer()
+		if err != nil {
+			unavailable(t, err)
+		}
+		defer r.Release()
+		r.b.ShaderMasks = shader
+		pix = renderRaw(t, r, s, false)
+		for i := range r.b.Instances {
+			if r.b.Instances[i].Transform1[3] == 4 {
+				evaluated++
+			}
+		}
+		return pix, r.b.Masks, r.b.MaskSamples, evaluated
 	}
-	defer r.Release()
 	for _, c := range []struct {
 		name string
 		s    *scene.Scene
@@ -965,33 +979,20 @@ func TestShaderLinearClipMasksDrawTheSamePixels(t *testing.T) {
 		{"shader masks", gputest.ShaderMaskScene(), true},
 		{"masked clips", gputest.MaskedClipScene(), false},
 	} {
-		// Masks counts every mask the builder rasterized since it was
-		// made, so each frame's are the difference.
-		r.b.ShaderMasks = false
-		before := r.b.Masks
-		want := renderRaw(t, r, c.s, false)
-		rasterized := r.b.Masks - before
-		r.b.ShaderMasks = true
-		before = r.b.Masks
-		got := renderRaw(t, r, c.s, false)
-		shader := r.b.Masks - before
+		want, rasterized, rasterSamples, _ := render(c.s, false)
+		got, shader, shaderSamples, evaluated := render(c.s, true)
 		if d := differing(got, want); d != 0 {
 			t.Errorf("%s: %d bytes differ from the rasterized masks", c.name, d)
 		}
-		if rasterized == 0 {
-			t.Errorf("%s: no mask was rasterized to compare", c.name)
+		if rasterized == 0 || rasterSamples == 0 {
+			t.Errorf("%s: no mask was rasterized and sampled to compare", c.name)
 		}
-		if c.none && shader != 0 {
-			t.Errorf("%s: %d masks still rasterized, want none", c.name, shader)
+		if c.none && (shader != 0 || shaderSamples != 0) {
+			t.Errorf("%s: the shader path rasterized %d masks and sampled %d of them, want none", c.name, shader, shaderSamples)
 		}
-		if shader >= rasterized {
-			t.Errorf("%s: %d masks rasterized with the shader path, %d without", c.name, shader, rasterized)
-		}
-		evaluated := 0
-		for i := range r.b.Instances {
-			if r.b.Instances[i].Transform1[3] == 4 {
-				evaluated++
-			}
+		if shader >= rasterized || shaderSamples >= rasterSamples {
+			t.Errorf("%s: the shader path rasterized %d masks and sampled %d, against %d and %d without",
+				c.name, shader, shaderSamples, rasterized, rasterSamples)
 		}
 		if evaluated == 0 {
 			t.Errorf("%s: no instance evaluated its mask in the shader", c.name)
