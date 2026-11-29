@@ -346,34 +346,7 @@ float localCoverage(float2 p, float4 rect, float4 radii, float affine, Frame fr)
 		}
 	return n / 16.0f;
 }
-// maskAlpha returns the alpha of a linear gradient clip mask at p, whose
-// start and end points are g0 and g1, at the alphas c0 and c1, as
-// internal/raster's painter computes it: where p lies along the gradient,
-// clamped, and the alphas mixed there.
-float maskAlpha(float2 p, float2 g0, float2 g1, float c0, float c1) {
-	float2 d = g1 - g0;
-	float t = 0.0f;
-	float l = d.x * d.x + d.y * d.y;
-	if (l > 0.0f)
-		t = saturate(precise::divide((p.x - g0.x) * d.x + (p.y - g0.y) * d.y, max(l, 0.0001f)));
-	return c0 * (1.0f - t) + c1 * t;
-}
-
 float clipCoverage(VSOut v, Inst i, texture2d<float> mask, sampler samp) {
-	if (i.transform1.w > 3.5f) {
-		// A clip mask the builder found to be linear gradients over the
-		// scissor rectangle, which the clips around them leave whole (see
-		// gpu.shaderMaskOf): its alpha at this pixel is the product of the
-		// gradients' alphas there, rounded to 8 bits as the mask the CPU
-		// rasterizes is.
-		float2 p = v.pos.xy;
-		float a = maskAlpha(p, i.clip.xy, i.clip.zw, i.mask.x, i.mask.y);
-		a *= maskAlpha(p, i.clipRadii.xy, i.clipRadii.zw, i.mask.z, i.mask.w);
-		// The 8-bit alpha of a mask texture: half up, as the CPU's
-		// rasterizer writes it, and the float a unorm texel turns into.
-		float a8 = round(saturate(a) * 255.0f);
-		return precise::divide(a8, 255.0f);
-	}
 	if (i.transform1.w > 2.5f)
 		return 1.0f; // the builder found the clip's rectangle to hold the whole quad
 	Frame fr = frameOf(v, i);
@@ -657,11 +630,129 @@ float dash(float2 p, float4 rect, float4 w) {
 	return coverage(k - 2.0f * floor(k * 0.5f) < 0.5f ? -edge : edge);
 }
 
+// maskRectCoverage returns how much of the pixel at p a rounded clip
+// covers, as internal/raster's coverage computes it: the area of the pixel
+// near square corners, and the signed distance to the rounded one near the
+// others, with the twin products fused and the root taken as the CPU does.
+float maskRectCoverage(float2 p, float4 rc, float4 radii) {
+	float2 h = rc.zw * 0.5f;
+	float2 q = p - rc.xy - h;
+	float r = q.x < 0.0f ? (q.y < 0.0f ? radii.x : radii.w) : (q.y < 0.0f ? radii.y : radii.z);
+	if (r <= 0.0f) {
+		float2 c = saturate(min(rc.xy + rc.zw, p + 0.5f) - max(rc.xy, p - 0.5f));
+		return c.x * c.y;
+	}
+	// The sums go through fused multiply-adds, so that the compiler cannot
+	// reassociate them away from the CPU's order: (|q| - h) + r, then
+	// sqrt(a.x² + a.y²) - r, then 0.5 - d.
+	float2 a = precise::fma(float2(1.0f), abs(q), -h);
+	a = precise::fma(float2(1.0f), a, float2(r));
+	float s = a.x * a.x;
+	s = precise::fma(a.y, a.y, s);
+	float d;
+	if (a.x > 0.0f && a.y > 0.0f) {
+		d = precise::fma(1.0f, precise::sqrt(s), -r);
+	} else {
+		d = precise::fma(1.0f, max(a.x, a.y), -r);
+	}
+	return saturate(precise::fma(-1.0f, d, 0.5f));
+}
+
+// maskLinearT returns where p lies along the linear gradient g, as
+// internal/raster's painter computes it: one product, then the other fused
+// into its sum, over the squared length.
+float maskLinearT(float2 p, float4 g) {
+	float2 d = g.zw - g.xy, v = p - g.xy;
+	float l = d.x * d.x;
+	l = precise::fma(d.y, d.y, l);
+	float t = v.x * d.x;
+	t = precise::fma(v.y, d.y, t);
+	return precise::divide(t, max(l, 0.0001f));
+}
+
+// maskStopsAlpha returns the alpha at t of the stops in the stops texture
+// from first, n, as internal/raster's stopsAt mixes them: the first's
+// before it, the last's after it, between two their alphas mixed.
+float maskStopsAlpha(texture2d<float> stops, int first, int n, float t) {
+	int k = 2 * first;
+	float4 a = stops.read(uint2(k % 1024, k / 1024));
+	float4 ap = stops.read(uint2((k + 1) % 1024, (k + 1) / 1024));
+	if (t <= ap.x)
+		return a.a;
+	k = 2 * (first + n - 1);
+	float4 b = stops.read(uint2(k % 1024, k / 1024));
+	float4 bp = stops.read(uint2((k + 1) % 1024, (k + 1) / 1024));
+	if (t >= bp.x)
+		return b.a;
+	for (int i = 1; i < n - 1; i++) {
+		k = 2 * (first + i);
+		float4 c = stops.read(uint2(k % 1024, k / 1024));
+		float4 cp = stops.read(uint2((k + 1) % 1024, (k + 1) / 1024));
+		if (t < cp.x) {
+			b = c;
+			bp = cp;
+			break;
+		}
+		a = c;
+		ap = cp;
+	}
+	float f = saturate(precise::divide(t - ap.x, max(bp.x - ap.x, 1e-6f)));
+	float alpha = a.a * (1.0f - f);
+	return precise::fma(b.a, f, alpha);
+}
+
+// shaderMaskClip returns the alpha of the clip mask instance i draws with,
+// at the frame pixel p (see gpu.shaderMaskOf): the product, in the clips'
+// order, of one rounded clip's coverage and of the alphas of at most two
+// linear gradients, rounded to the 8-bit level and divided as a mask
+// texture's texel is.
+float shaderMaskClip(float2 p, Inst i, texture2d<float> stops, const device float4 *masks) {
+	int base = int(i.mask.x); // in float4s
+	float4 flags = masks[base + 6];
+	bool hasRect = flags.x > 0.5f;
+	int ng = int(flags.y), rectPos = int(flags.z);
+	float4 alphas = masks[base + 4], ranges = masks[base + 5];
+	float a = 1.0f;
+	for (int g = 0; g < 2; g++) {
+		if (g >= ng)
+			break;
+		if (hasRect && rectPos == g)
+			a *= maskRectCoverage(p, masks[base], masks[base + 1]);
+		float t = maskLinearT(p, masks[base + 2 + g]);
+		if (g == 0 && ranges.y > 0.5f) {
+			a *= maskStopsAlpha(stops, int(ranges.x), int(ranges.y), t);
+		} else if (g == 1 && ranges.w > 0.5f) {
+			a *= maskStopsAlpha(stops, int(ranges.z), int(ranges.w), t);
+		} else if (g == 0) {
+			float f = saturate(t);
+			float ga = alphas.x * (1.0f - f);
+			a *= precise::fma(alphas.y, f, ga);
+		} else {
+			float f = saturate(t);
+			float ga = alphas.z * (1.0f - f);
+			a *= precise::fma(alphas.w, f, ga);
+		}
+	}
+	if (hasRect && rectPos >= ng)
+		a *= maskRectCoverage(p, masks[base], masks[base + 1]);
+	return precise::divide(round(saturate(a) * 255.0f), 255.0f);
+}
+
+// clipOf returns how much the clip of instance i lets through at v: a clip
+// mask the shader evaluates itself, or the clip's coverage and mask
+// texture as clipCoverage reads them.
+float clipOf(VSOut v, Inst i, texture2d<float> clipTex, sampler samp, texture2d<float> stops,
+			 const device float4 *masks) {
+	if (i.transform1.w > 3.5f)
+		return shaderMaskClip(v.pos.xy, i, stops, masks);
+	return clipCoverage(v, i, clipTex, samp);
+}
+
 fragment PSOut ps(VSOut v [[stage_in]], const device Inst *insts [[buffer(0)]],
 				  constant float4 &globals [[buffer(1)]], texture2d<float> maskTex [[texture(0)]],
 				  texture2d<float> colorTex [[texture(1)]], texture2d<float> imageTex [[texture(2)]],
 				  texture2d<float> clipTex [[texture(4)]], texture2d<float> stopsTex [[texture(9)]],
-				  sampler samp [[sampler(0)]]) {
+				  const device float4 *maskData [[buffer(3)]], sampler samp [[sampler(0)]]) {
 	Inst i = insts[v.inst];
 	float2 dtex = fwidth(v.tex);
 	float kind = i.params.x;
@@ -732,17 +823,17 @@ fragment PSOut ps(VSOut v [[stage_in]], const device Inst *insts [[buffer(0)]],
 				float3 rgb = sampleLocal(colorTex, samp, v.tex, i.uv, 1.0f).rgb;
 				res = c * textCoverage((rgb.r + rgb.g + rgb.b) / 3.0f, straight, i.inner.x, i.inner.y, i.radii) *
 					  glyphCov;
-				res *= clipCoverage(v, i, clipTex, samp) * i.params.w;
+				res *= clipOf(v, i, clipTex, samp, stopsTex, maskData) * i.params.w;
 				return PSOut{res, res.aaaa};
 			}
 			float3 a = subpixelCoverage(sampleLocal(colorTex, samp, v.tex, i.uv, i.transform0.w).rgb, straight,
 										i.inner.x, i.inner.y, i.radii);
-			float3 w = a * c.a * clipCoverage(v, i, clipTex, samp) * i.params.w;
+			float3 w = a * c.a * clipOf(v, i, clipTex, samp, stopsTex, maskData) * i.params.w;
 			float wa = (w.r + w.g + w.b) / 3.0f;
 			return PSOut{float4(straight * w, wa), float4(w, wa)};
 		}
 	}
-	float clip = clipCoverage(v, i, clipTex, samp);
+	float clip = clipOf(v, i, clipTex, samp, stopsTex, maskData);
 	res *= clip * i.params.w;
 	return PSOut{res, res.aaaa};
 }
