@@ -79,6 +79,20 @@ func (e *node) DragMissed() (Point, bool) {
 	return Point{e.st.missX, e.st.missY}, true
 }
 
+// HoverSuppressed reports whether a drag in flight keeps pointer hover from
+// painting: a value dragged from an element (Drag, DragData), or files
+// dragged in from another app. Hovered answers false while it does, so a
+// view that reads the pointer's own box for a hover — a pill whose pointer a
+// child takes, a strip revealed at the window's top — asks here first.
+//
+// A drag's own marks are not hovers and do not ask: Drag, DragOver and
+// FileDragOver answer as they did, as does PointerPosition, for the drop
+// target's highlight, the insertion bar and the copy following the pointer.
+func (c *Context) HoverSuppressed() bool {
+	rt := c.runtime()
+	return rt != nil && rt.hoverSuppressed()
+}
+
 // Dragging reports whether the element is dragging its value (Drag), or
 // the pointer is dragging the element (Draggable).
 func (e *node) Dragging() bool {

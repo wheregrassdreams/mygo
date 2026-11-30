@@ -1745,7 +1745,9 @@ func Local[T any](e Element, key any, init func() T) *T {
 // Right opens a submenu and Left closes it, the other way round right to
 // left (Direction); Enter and Space choose an item, Escape closes the
 // submenu on top, and Tab and a press outside the menu close it. The
-// pointer highlights the item it moves onto, opening its submenu.
+// pointer highlights the item it moves onto, opening its submenu, but for
+// those it crosses heading for a submenu that shows, which stays open
+// until the pointer rests on one of them (menuAimGrace).
 // Assistive technology sees a menu button, expanded while its menu shows,
 // and a menu of items, check box items and radio items. PopoverMenuButton
 // draws its menu with these parts, in the theme's look.
@@ -3984,22 +3986,6 @@ func (_handle Element) Blur(sigma float32) Element {
 	return wrapElement(_node.Blur(sigma))
 }
 
-// GradedBlur blurs the element, with its children, by sigma DIPs where g's
-// alpha is opaque, by less where it is translucent and not at all where it is
-// transparent, one blur per level of the mask. It is what a bar over a
-// scrolling list wants: the rows blur and dissolve as they slide under it,
-// without a surface painted over them, so a translucent window keeps blending
-// with what is behind it.
-func (_handle Element) GradedBlur(sigma float32, g LinearGradient) Element {
-	_node := _handle.node()
-	if _node == nil {
-		return Element{}
-	}
-	_ctx := _node.c
-	_ = _ctx
-	return wrapElement(_node.GradedBlur(sigma, g))
-}
-
 // Bold sets a bold font weight.
 func (_handle Element) Bold() Element {
 	_node := _handle.node()
@@ -5522,6 +5508,30 @@ func (_handle Element) GapY(v float32) Element {
 	return wrapElement(_node.GapY(v))
 }
 
+// GradedBlur blurs the element, with its children, by sigma DIPs where g's
+// alpha is opaque, by less where it is translucent and not at all where it is
+// transparent, as CSS's mask-image and filter: blur() do together, one blur
+// per level of the mask. It is what a bar over a scrolling list wants: the
+// rows blur and dissolve as they slide under it, without a surface painted
+// over them, so a translucent window keeps blending with what is behind it.
+//
+//	top := ui.RGB(0, 0, 0)
+//	list.GradedBlur(8, ui.LinearGradient{Angle: 180,
+//		Stops: []ui.GradientStop{{top, 0}, {top, 0.15}, {ui.Transparent, 0.30}}})
+//
+// The element renders into a bitmap, as Effect and Blur do, and an element
+// with an Effect or a Mask of layers draws through them instead: only what
+// shows changes.
+func (_handle Element) GradedBlur(sigma float32, g LinearGradient) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.GradedBlur(sigma, g))
+}
+
 // Gradient fills the element with a linear gradient from one color to
 // another, at angle degrees clockwise from upwards as in CSS: 180 goes
 // from top to bottom, 90 from left to right.
@@ -5723,6 +5733,12 @@ func (_handle Element) HitTest(fn func(x float32, y float32, r Rect) bool) Eleme
 // it builds the view anew, every element of it; read in a Draw callback,
 // as the window paints, it only paints the last frame's elements again,
 // as the toolkit's controls do for their hovered looks.
+//
+// Nothing hovers while something is dragged (HoverSuppressed), the element
+// that carries the drag included: what a drag passes over is not hovered, so
+// a hover never reads as the drop target the app does not have. What marks
+// where a drag would land reads Drag, DragOver or FileDragOver, which answer
+// as they did.
 func (_handle Element) Hovered() bool {
 	_node := _handle.node()
 	if _node == nil {

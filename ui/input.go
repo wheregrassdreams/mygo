@@ -1750,6 +1750,12 @@ const (
 // it builds the view anew, every element of it; read in a Draw callback,
 // as the window paints, it only paints the last frame's elements again,
 // as the toolkit's controls do for their hovered looks.
+//
+// Nothing hovers while something is dragged (HoverSuppressed), the element
+// that carries the drag included: what a drag passes over is not hovered, so
+// a hover never reads as the drop target the app does not have. What marks
+// where a drag would land reads Drag, DragOver or FileDragOver, which answer
+// as they did.
 func (e *node) Hovered() bool {
 	if !e.hasState() {
 		return false
@@ -1769,6 +1775,9 @@ func (e *node) Hovered() bool {
 	if rt.insp.isForced(e.id, forceHover) {
 		return true
 	}
+	if rt.hoverSuppressed() {
+		return false
+	}
 	if !slices.Contains(rt.hover, e.id) {
 		return false
 	}
@@ -1779,6 +1788,16 @@ func (e *node) Hovered() bool {
 		return rt.pointerIn && rt.contains(s, Rect{s.x, s.y, s.w, s.h}, rt.pointerX, rt.pointerY)
 	}
 	return true
+}
+
+// hoverSuppressed reports whether a drag in flight keeps hover quiet: a value
+// dragged from an element (Drag, a list's rows, DragData), or files dragged in
+// from another app.
+func (rt *engine) hoverSuppressed() bool {
+	if d := rt.drag; d != nil && !d.canceled {
+		return true
+	}
+	return rt.incoming != nil
 }
 
 // pressMove asks for a frame when the pointer, pressing an element, moves
