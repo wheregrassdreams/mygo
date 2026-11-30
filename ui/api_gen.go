@@ -5490,6 +5490,12 @@ func (_handle Element) HitTest(fn func(x float32, y float32, r Rect) bool) Eleme
 // them, as in CSS, and the others hover no more: a button that shows over
 // a row stays as it is pressed, and dragging over other elements does not
 // light them up.
+//
+// Nothing hovers while something is dragged (HoverSuppressed), the element
+// that carries the drag included: what a drag passes over is not hovered, so
+// a hover never reads as the drop target the app does not have. What marks
+// where a drag would land reads Drag, DragOver or FileDragOver, which answer
+// as they did.
 func (_handle Element) Hovered() bool {
 	_node := _handle.node()
 	if _node == nil {
