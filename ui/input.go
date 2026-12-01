@@ -785,14 +785,6 @@ func (rt *engine) scrollChain(chain []uint64, dx, dy float32, mods Modifiers, pr
 		if sideways && s.rtl {
 			sx = -sx
 		}
-		// A container that scrolls across and not down takes the wheel's
-		// up and down, as a strip of tabs does.
-		if sx == 0 && sy != 0 && s.flags&flagScrollX != 0 && s.flags&flagScrollY == 0 {
-			sx, sy = sy, 0
-			if s.rtl {
-				sx = -sx
-			}
-		}
 		if !precise {
 			// A notch goes to the next place of a container that snaps.
 			if moved, took := rt.snapNotch(s, sx, sy); took {
