@@ -2,7 +2,7 @@
 
 `github.com/wheregrassdreams/mygo` is upstream `github.com/egoist/mygo`
 `v0.10.0` (`ebde9399`) plus the patches below, on branch `muse/v0.10.0`, tagged
-`v0.10.0-muse.1`. Tags are published and never rewritten, so a patch leaves by
+`v0.10.0-muse.3`. Tags are published and never rewritten, so a patch leaves by
 a revert commit, not by a rebase.
 
 `v0.8.3-muse.7` (branch `muse/v0.8.3`, head `3c8fe6c4`) is kept as the
@@ -23,36 +23,69 @@ new because the base is.
 | `28ae2e1d` | linear gradient clip masks evaluated in the fragment shader | fork-bound: GPU shader masks |
 | `696852ef` (`9272aba0`, `d7c0b5dd` tests) | rounded and `Stops` clip masks evaluated in the shader | fork-bound: GPU shader masks |
 
-## Patches on `perf/graded-blur-band` (not tagged)
+## Patches at `v0.10.0-muse.3`
 
-`GradedBlur` used to flatten the whole element into a canvas and blur all of
-it. On this branch it flattens only the band its gradient shows in, grown by
-the blur's reach, and paints the rest of the element as it is, so that a page
-taller than the window pays the blur of its edge rather than of its whole
-body: the two paints split the element's box on whole pixels, and no pixel is
-drawn twice. A gradient off an axis, one with stops, and an element that a
-fade, opacity, a `Cache` or a web view takes keep the whole-element path, as
-does `MYGO_GRADED_BLUR_BAND=0`.
+The five patches listed above, and the graded blur, which now flattens an
+element once and grades only its band.
 
-Two switches ride with it, read from the environment once at start and
-settable while painting: `MYGO_GRADED_BLUR_BAND` (`0`, `false`, `off` or `no`
-paints the whole element, as before), and `MYGO_GRADED_BLUR_LEVELS` (how many
-blurs a graded blur blends, the sharp content among them, 2 to 4, 3 by
-default). `ui.SetGradedBlurBand`/`ui.GradedBlurBand` and
+### `GradedBlur`: one layer, the band blurred
+
+`v0.10.0-muse.1` flattened the whole element into a canvas and blurred all of
+it: its contents reached the renderer as one image, but the page paid for the
+blur of its whole body. `v0.10.0-muse.2` (`9d09f370`) flattened only the band
+its gradient shows in — the slab the mask's alpha is above zero in, grown by
+the blur's reach, its inner edge snapped to a device pixel — and painted the
+rest of the element as it is: it paid for the band's blur, but the element's
+children were painted twice a frame, once directly and once into the band's
+layer, and they reached the renderer as their own draws (3526 instances in
+264 batches, against `muse.1`'s 27 in 8, on the collection home's harness).
+
+`v0.10.0-muse.3` keeps both. The element flattens **once**, into one layer of
+what shows of it (clipped to the window, grown by the blur's reach), and that
+layer is graded: the band is composited from the layer — the content, then
+the blurred levels masked to the gradient — and cut to the band, and the rest
+of the box draws sharp from the same layer, not by painting the content
+again. So the element's own content is painted once a frame and reaches the
+renderer as one image, while only the band loses its focus.
+
+When what shows of the element cannot fit in one layer — an effect's layer is
+at most 8192 pixels a side, so a window taller than 4096 DIPs at 2× — it
+falls back to `v0.10.0-muse.2`'s band-only paint: the band's layer, and the
+rest painted as it is. That is the only path that paints content twice;
+`TestGradedBlurBandFitsTheLayer` pins it.
+
+Unchanged: an off-axis or stopped gradient, a fade, opacity, a `Cache` or a
+web view falls back to the whole-element path (as at `muse.1`), as does
+`MYGO_GRADED_BLUR_BAND=0`. `MYGO_GRADED_BLUR_LEVELS` (2 to 4, 3 by default)
+is still how many blur levels a graded blur blends, so the level count can be
+matched across tags; `ui.SetGradedBlurBand`/`ui.GradedBlurBand` and
 `ui.SetGradedBlurLevels`/`ui.GradedBlurLevels` are the same two at runtime.
+
+Measured on the collection home (30 cards, 900×680, scale 2, one CPU, a
+whole-window software raster, 40 samples after 5 warm frames, CPU time p50,
+median of three interleaved runs): `v0.10.0-muse.1` 249 ms,
+`v0.10.0-muse.2` 166 ms, `v0.10.0-muse.3` 80 ms; the no-graded-blur control is
+21 ms. In the same harness the frame's draw ops go from 211 at `muse.2` back
+to 22 at `muse.3` (`muse.1` 17), and the renderer's instances/batches from
+3526/264 (`muse.2`) back to 28/9 (`muse.1` 27/8). The home's pixels are
+identical between `muse.1` and `muse.3` at scroll 10; band on/off at
+900×680 and 1600×1000, scroll 1/60/200, differs in 0 of 612,000 and 0 of
+1,600,000 pixels (`muse.2` differed in 0.16–0.24%, max 2/255).
 
 | commit | patch | bucket |
 | --- | --- | --- |
-| `perf/graded-blur-band` | `GradedBlur`: paint its band, and paint the rest as it is, with the band and the levels' switches | plugin/app-side |
+| `fcbce748` | `GradedBlur`: flatten the element once, and grade only its band | plugin/app-side |
+| `9d09f370` | `GradedBlur`: paint its band, and paint the rest as it is (kept as the tag before this, and the fallback) | plugin/app-side |
 
 It leaves for the app to keep, as the graded blur itself does: the band is
 how the blur should paint, and the switches are for measuring it and for
 falling back until the app no longer needs them.
 
-Nine commits, 23 files, 1203 added / 34 removed lines of hand-written code
-outside the three generated libraries. `f7daacdf` (`cmd/edgeplay`, the window
-for judging the graded blur) is local tooling and is not carried on this
-branch; it does not go upstream either.
+Twelve commits from `v0.10.0`, 25 files, 2322 added / 53 removed lines of
+hand-written code outside the three generated libraries; this tag's own
+change is four files, 381 added / 83 removed. `f7daacdf` (`cmd/edgeplay`,
+the window for judging the graded blur) is local tooling and is not carried
+on this branch; it does not go upstream either.
 
 ## Two caveats about this tag
 
