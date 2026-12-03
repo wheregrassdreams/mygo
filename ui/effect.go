@@ -65,17 +65,27 @@ func layerSide(n int) int {
 // whether it did: e's subtree rendered into its state's canvas, then the
 // effect over its box, or the canvas blurred. It paints nothing of e
 // outside p's clip.
-func (p *Painter) paintEffect(e *node) bool { return p.paintEffectArea(e, nil) }
+func (p *Painter) paintEffect(e *node) bool {
+	painted, _ := p.paintEffectArea(e, nil)
+	return painted
+}
 
-// paintEffectArea is paintEffect with the area a graded blur paints:
-// band, when not nil, is the slab of e's box its gradient shows in, which
-// the layer holds grown by the blur's reach, and which the composite is
-// cut to again; the rest of the box is then painted as it is
-// (paintBody) rather than through the layer. A nil band paints the
-// whole box through the layer, as paintEffect always did.
-func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
+// paintEffectArea is paintEffect with the band a graded blur paints:
+// band, when not nil, is the slab of e's box its gradient shows in, and
+// the parts of the box around it. The element flattens once into a layer
+// of what shows of it, from which the band is composited (blurred) and
+// the rest drawn sharp, so its content paints once and reaches the
+// renderer as one image. When that layer is too large to render apart,
+// only the band flattens, and the rest paints as it is (paintBody), as
+// v0.10.0-muse.2 did. A nil band paints the whole box through the layer,
+// as paintEffect always did.
+//
+// painted tells that it painted e; rest tells that the parts of the box
+// around the band still have to paint, rather than the layer's holding
+// them (the band-only fallback).
+func (p *Painter) paintEffectArea(e *node, band *gradedBandPaint) (painted, rest bool) {
 	if e.effect == nil && e.blur <= 0 && e.cache == nil || e.effecting {
-		return false
+		return false, false
 	}
 	// A blur reaches 3 sigma: as far as it shows.
 	m := Point{3 * e.blur, 3 * e.blur}
@@ -85,10 +95,22 @@ func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 	m.X, m.Y = max(m.X, 0), max(m.Y, 0)
 	grown := func(r Rect) Rect { return Rect{r.X - m.X, r.Y - m.Y, r.W + 2*m.X, r.H + 2*m.Y} }
 	box := Rect{e.x, e.y, e.w, e.h}
+	bandOnly := false
+	if band != nil {
+		// The band's layer holds what shows of the band, grown by the
+		// blur's reach: the blur reads past the band, which the composite
+		// then cuts away again.
+		layer := intersect(band.band, p.clipIn(e))
+		if layer.W <= 0 || layer.H <= 0 {
+			return true, false // nothing of the band shows
+		}
+		band.layer = grown(layer)
+	}
 	// What the layer holds: the box for an effect, which draws over it;
 	// for a blur or a Cache, what the element paints, as far as it
 	// painted the last time too (inkArea), blurred as far as the blur
-	// shows.
+	// shows. Through a band, it holds what shows of the element, so that
+	// the band and the rest come from one flattening.
 	content, view := box, Rect{}
 	if e.effect == nil {
 		// Out of view, but for what the blur brings into it, nothing
@@ -96,15 +118,10 @@ func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 		// so as not to be drawn again as it moves.
 		view = grown(p.clipIn(e))
 		if band != nil {
-			// The band's layer holds what shows of the band, grown by the
-			// blur's reach: the blur reads past the band, which the
-			// composite then cuts away. What the element paints beyond the
-			// band is not the layer's business; it paints as it is.
-			content = intersect(*band, p.clipIn(e))
+			content = intersect(box, p.clipIn(e))
 			if content.W <= 0 || content.H <= 0 {
-				return true // nothing of the band shows
+				return true, false
 			}
-			view = grown(content)
 		}
 		if e.cache != nil {
 			content, view = e.cache.area(e), everywhere
@@ -115,10 +132,10 @@ func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 	}
 	from := grown(content)
 	if box.W <= 0 || box.H <= 0 || !p.visible(from, 4) {
-		return true
+		return true, false
 	}
 	if e.effect == nil && p.opacity*e.fade() <= 0.001 {
-		return true // faded out
+		return true, false // faded out
 	}
 	s := p.scale
 	// A kept layer alone renders at the scale its transform shows it at
@@ -134,7 +151,16 @@ func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 	var w, h int
 	for again := false; ; again = true {
 		if cv, x0, y0, w, h = p.layer(e, from, ls); cv == nil {
-			return false // too large to render apart: as it is
+			if band == nil || bandOnly {
+				return false, false // too large to render apart: as it is
+			}
+			// What shows of the element is too large to hold in one
+			// layer: the band alone flattens, and the rest paints as it
+			// is, as v0.10.0-muse.2 painted.
+			bandOnly = true
+			from = band.layer
+			view = from
+			continue
 		}
 		render := layerPaint(e, -x0/ls, -y0/ls, p.lifting, view)
 		if e.cache != nil {
@@ -143,9 +169,9 @@ func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 			cv.drawPart(p, s, w, h, render)
 		}
 		if band != nil {
-			// The layer holds the band and the blur's reach, no more:
-			// what the element paints past it is cut here, and paints as
-			// it is outside the band.
+			// One paint: the layer holds the band and the blur's reach,
+			// or the element as it shows, no more; what painted past
+			// either is cut here.
 			p.keepInk(e, cv, x0, y0, ls)
 			break
 		}
@@ -164,16 +190,16 @@ func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 		// The content is the bitmap's top left w×h pixels: the effect
 		// draws over those, and reads it transparent beyond.
 		e.effect.PaintEffect(p, box, cv.region(w, h), Point{box.X*s - x0, box.Y*s - y0})
-		return true
+		return true, false
 	}
 	if e.blurMask != nil && e.blur > 0 {
-		p.layerGradedBlur(e, cv, x0, y0, w, h, p.opacity*e.fade(), e.blur*s, *e.blurMask, GradedBlurLevels(), band)
-		return true
+		p.layerGradedBlur(e, cv, x0, y0, w, h, p.opacity*e.fade(), e.blur*s, *e.blurMask, GradedBlurLevels(), band, bandOnly)
+		return true, band != nil && bandOnly
 	}
 	// The canvas, blurred unless kept alone, in its pixels, where it was
 	// drawn from, faded with e's opacity as one image (paintGroup).
 	p.layerOp(cv, x0, y0, w, h, p.opacity*e.fade(), e.blur*s, q, still)
-	return true
+	return true, false
 }
 
 // layerGradedBlur draws e's layer as GradedBlur asks: the content into a
@@ -188,46 +214,74 @@ func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 // one onto p, each would fade what is under it again, and a translucent
 // window would show the content's edges through a haze of them.
 //
-// band, when not nil, is the part of e's box the composite paints: the
-// layer holds the band grown by the blur's reach, and what the blur read
-// past the band is cut away here, so that band and rest meet once.
-func (p *Painter) layerGradedBlur(e *node, cv *Canvas, x0, y0 float32, w, h int, opacity, blur float32, g LinearGradient, levels int, band *Rect) {
+// band, when not nil, is the part of e's box the composite paints: cv is
+// the element's one layer, and the composite reads the band grown by the
+// blur's reach from it, so that only the band is blurred; what it read
+// past the band is cut away here, and the rest of the box draws sharp
+// from cv, not by painting the element again. bandOnly tells that cv is
+// the band's layer alone (the fallback when the element's layer is too
+// large), so the rest paints as it is instead.
+func (p *Painter) layerGradedBlur(e *node, cv *Canvas, x0, y0 float32, w, h int, opacity, blur float32, g LinearGradient, levels int, band *gradedBandPaint, bandOnly bool) {
 	s := p.scale
+	// The composite's canvas, and where it reads cv: the band's layer when
+	// a band paints, the element's layer otherwise. They are the same
+	// layer in the band-only fallback.
+	dstX, dstY, dstW, dstH := x0, y0, w, h
+	var srcX, srcY float32
+	if band != nil {
+		dstX, dstY, dstW, dstH = pixelArea(band.layer, s)
+		srcX, srcY = dstX-x0, dstY-y0
+	}
 	dst := e.st.blurLayer
 	switch {
 	case dst == nil:
-		dst = NewCanvas(layerSide(w), layerSide(h))
+		dst = NewCanvas(layerSide(dstW), layerSide(dstH))
 		e.st.blurLayer = dst
-	case dst.img.W < w || dst.img.H < h || dst.img.W-w >= 2*effectLayerStep || dst.img.H-h >= 2*effectLayerStep:
-		dst.resize(layerSide(w), layerSide(h))
+	case dst.img.W < dstW || dst.img.H < dstH || dst.img.W-dstW >= 2*effectLayerStep || dst.img.H-dstH >= 2*effectLayerStep:
+		dst.resize(layerSide(dstW), layerSide(dstH))
 	}
 	dst.img.Transient = true
 	// A blurred element renders at the window's scale (layerScale returns 1
 	// for it), so its levels are drawn 1:1, on whole pixels.
-	// The element's box in the layer's space, where the mask's line runs.
-	box := Rect{X: e.x - x0/s, Y: e.y - y0/s, W: e.w, H: e.h}
-	dst.drawPart(p, s, w, h, func(cp *Painter) {
-		cp.layerOp(cv, 0, 0, w, h, 1, 0, 1, false)
+	// The element's box in the composite's space, where the mask's line
+	// runs.
+	box := Rect{X: e.x - dstX/s, Y: e.y - dstY/s, W: e.w, H: e.h}
+	dst.drawPart(p, s, dstW, dstH, func(cp *Painter) {
+		cp.layerOpSrc(cv, srcX, srcY, 0, 0, dstW, dstH, 1, 0)
 		for i := 1; i < levels; i++ {
 			t := float32(i) / float32(levels-1)
 			op := scene.Op{Kind: scene.OpPushClip, Rect: cp.snap(box)}
 			cp.gradient(&op, blurBand(g, t, levels))
 			cp.add(op)
-			cp.layerOp(cv, 0, 0, w, h, 1, blur*t, 1, false)
+			cp.layerOpSrc(cv, srcX, srcY, 0, 0, dstW, dstH, 1, blur*t)
 			cp.add(scene.Op{Kind: scene.OpPopClip})
 		}
 	})
 	if band != nil {
-		// The band alone shows: what the layer read past it, for the blur,
-		// is cut here, and the rest of the element paints as it is.
+		// The band alone shows from the composite: what the blur read
+		// past it is cut here.
 		savedClip := p.clip
-		p.pushClip(*band, [4]float32{})
-		p.layerOp(dst, x0, y0, w, h, opacity, 0, 1, false)
+		p.pushClip(band.band, [4]float32{})
+		p.layerOp(dst, dstX, dstY, dstW, dstH, opacity, 0, 1, false)
 		p.popClip()
 		p.clip = savedClip
+		if !bandOnly {
+			// The rest of the box draws sharp from the same layer the
+			// element painted once, cut so that the two meet once.
+			for _, r := range band.outside {
+				if r.W <= 0 || r.H <= 0 {
+					continue
+				}
+				savedClip := p.clip
+				p.pushClip(r, [4]float32{})
+				p.layerOp(cv, x0, y0, w, h, opacity, 0, 1, false)
+				p.popClip()
+				p.clip = savedClip
+			}
+		}
 		return
 	}
-	p.layerOp(dst, x0, y0, w, h, opacity, 0, 1, false)
+	p.layerOp(dst, dstX, dstY, dstW, dstH, opacity, 0, 1, false)
 }
 
 // blurBand returns g with its alpha made the band where t of a graded
@@ -271,15 +325,22 @@ func blurBand(g LinearGradient, t float32, levels int) LinearGradient {
 	return band
 }
 
-// layer returns e's state's canvas, made or resized to hold the pixels
-// of from, an area of e's own space, on the grid of s pixels a DIP: their
-// corner and their size, or a nil canvas when too large to render apart.
-func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float32, w, h int) {
+// pixelArea returns the pixels a layer holds for from, an area of an
+// element's own space, on the grid of s pixels a DIP: their corner and
+// their size.
+func pixelArea(from Rect, s float32) (x0, y0 float32, w, h int) {
 	x0 = float32(math.Floor(float64(from.X * s)))
 	y0 = float32(math.Floor(float64(from.Y * s)))
 	x1 := float32(math.Ceil(float64((from.X + from.W) * s)))
 	y1 := float32(math.Ceil(float64((from.Y + from.H) * s)))
-	w, h = int(x1-x0), int(y1-y0)
+	return x0, y0, int(x1 - x0), int(y1 - y0)
+}
+
+// layer returns e's state's canvas, made or resized to hold the pixels
+// of from, an area of e's own space, on the grid of s pixels a DIP: their
+// corner and their size, or a nil canvas when too large to render apart.
+func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float32, w, h int) {
+	x0, y0, w, h = pixelArea(from, s)
 	if w <= 0 || h <= 0 || w > maxEffectLayer || h > maxEffectLayer {
 		return nil, 0, 0, 0, 0
 	}
@@ -340,6 +401,21 @@ func (p *Painter) layerOp(cv *Canvas, x0, y0 float32, w, h int, opacity, blur, q
 		rect = scene.Rect{X: x0, Y: y0, W: float32(w), H: float32(h)}
 	}
 	p.add(scene.Op{Kind: scene.OpImage, Rect: rect, Image: cv.img, Src: scene.Rect{W: float32(w), H: float32(h)}, Opacity: opacity, Blur: blur})
+}
+
+// layerOpSrc draws the w×h pixels of cv from (sx, sy) at x0, y0 pixels,
+// with opacity and blurred by blur pixels: layerOp for a part of a layer,
+// as a band's composite reads the band and the blur's reach from the
+// element's one layer.
+func (p *Painter) layerOpSrc(cv *Canvas, sx, sy, x0, y0 float32, w, h int, opacity, blur float32) {
+	s := p.scale
+	area := Rect{X: x0 / s, Y: y0 / s, W: float32(w) / s, H: float32(h) / s}
+	rect := p.snap(area)
+	if p.transform.Set {
+		rect = scene.Rect{X: x0, Y: y0, W: float32(w), H: float32(h)}
+	}
+	p.add(scene.Op{Kind: scene.OpImage, Rect: rect, Image: cv.img,
+		Src: scene.Rect{X: sx, Y: sy, W: float32(w), H: float32(h)}, Opacity: opacity, Blur: blur})
 }
 
 // unworld takes off the transform w of e's subtree, laid out as it moved

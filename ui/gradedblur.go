@@ -9,17 +9,20 @@ import (
 )
 
 // A graded blur paints an element through its gradient mask: sharp where
-// the mask is transparent, blurred where it is opaque. It may paint only
-// the band the mask shows in, and leave the rest of the element to paint
-// as it is, so that the layer it flattens, and the blurs it blends, hold
-// the band and the blur's reach around it rather than the whole element.
-// The band and the rest split the element's box, so each pixel is painted
-// once, and only the band's composite is cut to the band.
+// the mask is transparent, blurred where it is opaque. It flattens the
+// element once, as much of it as shows, grown by the blur's reach, and
+// grades that one layer: only the band the mask shows in is composited,
+// blurred, and the rest of the box draws sharp from the same layer. So the
+// element's content is painted once a frame and reaches the renderer as
+// one image, while the blurs hold the band and the blur's reach around it
+// rather than the whole element. When that layer is too large to hold what
+// shows, it falls back to flattening the band alone and painting the rest
+// as it is, as v0.10.0-muse.2 did.
 //
-// The settings below say whether that happens and how many blurs a graded
-// blur blends. They are read while painting, so they may change between
-// frames, and a window reading them from the environment gets the same
-// page it had before the band when it asks for it.
+// The settings below say whether the band is graded at all and how many
+// blurs a graded blur blends. They are read while painting, so they may
+// change between frames, and a window reading them from the environment
+// gets the same page it had before the band when it asks for it.
 
 const (
 	// minGradedBlurLevels and maxGradedBlurLevels bound
@@ -73,10 +76,11 @@ func SetGradedBlurLevels(n int) { gradedBlurLevels.Store(int32(clampGradedBlurLe
 // GradedBlurLevels returns how many blurs a graded blur blends, 2 to 4.
 func GradedBlurLevels() int { return int(gradedBlurLevels.Load()) }
 
-// SetGradedBlurBand has a graded blur paint only the band its gradient
-// shows in, and the rest of the element as it is (true), or flatten the
-// whole element through its layer (false), as it painted before the band.
-// It is safe to call while painting, and the next frame paints with it.
+// SetGradedBlurBand has a graded blur flatten the element once and grade
+// only the band its gradient shows in, drawing the rest sharp from that
+// layer (true); or flatten the whole element through its layer and grade
+// all of it (false), as it painted before the band (v0.10.0-muse.1). It is
+// safe to call while painting, and the next frame paints with it.
 func SetGradedBlurBand(on bool) { gradedBlurBand.Store(on) }
 
 // GradedBlurBand reports whether a graded blur paints only the band its
@@ -221,19 +225,33 @@ func axisAngle(angle float32) int {
 	return -1
 }
 
+// gradedBandPaint is the band a graded blur paints: band is the slab of
+// the element's box its gradient shows in, outside the parts of the box
+// around it, and layer the band grown by the blur's reach, where the
+// element's one layer holds it (paintEffectArea sets layer).
+type gradedBandPaint struct {
+	band    Rect
+	outside [2]Rect
+	layer   Rect
+}
+
 // gradedBand returns the band of e a graded blur paints, and the parts of
 // its box around it, when it paints one: a blur with a gradient mask along
 // an axis, of an element nothing fades, dims, caches, or shows a web view
 // through, as the collection home's scroll edge is. It is false when the
 // element has to paint whole through its layer instead, as every graded
 // blur painted before the band.
-func (p *Painter) gradedBand(e *node) (band Rect, outside [2]Rect, ok bool) {
+func (p *Painter) gradedBand(e *node) (g gradedBandPaint, ok bool) {
 	if !GradedBlurBand() || e.effect != nil || e.cache != nil || e.blur <= 0 || e.blurMask == nil ||
 		e.effecting || e.webView != nil || e.fade() < 1 || p.opacity*e.fade() < 1 {
-		return Rect{}, [2]Rect{}, false
+		return gradedBandPaint{}, false
 	}
 	if e.flags&flagDisabled != 0 && !e.undimmed && !p.Theme().DisableAutoDimming {
-		return Rect{}, [2]Rect{}, false
+		return gradedBandPaint{}, false
 	}
-	return gradedBlurBandRects(*e.blurMask, Rect{e.x, e.y, e.w, e.h}, p.scale)
+	band, outside, ok := gradedBlurBandRects(*e.blurMask, Rect{e.x, e.y, e.w, e.h}, p.scale)
+	if !ok {
+		return gradedBandPaint{}, false
+	}
+	return gradedBandPaint{band: band, outside: outside}, true
 }

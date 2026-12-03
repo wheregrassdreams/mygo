@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"fmt"
 	"image"
 	"math"
 	"testing"
+
+	"github.com/egoist/mygo/internal/scene"
 )
 
 // gradedBlurPaper is the page the graded blur tests paint on.
@@ -385,5 +388,197 @@ func TestGradedBlurBandKeepsThePainterClip(t *testing.T) {
 	tt.Frame()
 	if got := tt.Image().RGBAAt(60, 160); got.R != marked.R || got.G != marked.G || got.B != marked.B {
 		t.Fatalf("the sibling below the band paints %v, want %v: the band left its clip behind", got, marked)
+	}
+}
+
+// canvasScenes returns the scenes of the canvases a frame drew, whose ops
+// are what its layer and its graded blur composite painted.
+func canvasScenes(s *scene.Scene) []*scene.Scene {
+	out := make([]*scene.Scene, 0, len(s.Canvases))
+	for _, c := range s.Canvases {
+		if c != nil && c.Scene != nil {
+			out = append(out, c.Scene)
+		}
+	}
+	return out
+}
+
+// TestGradedBlurPaintsItsContentOnce pins that the element's content is
+// painted once a frame, whichever way the band paints: the element
+// flattens into one layer and the band and the rest draw from it, rather
+// than the rest painting the element again as it is. A box straddles the
+// band's inner edge, so a paint that runs the children twice meets it
+// twice.
+func TestGradedBlurPaintsItsContentOnce(t *testing.T) {
+	g := LinearGradient{Angle: 180, From: RGB(0, 0, 0), To: Transparent, Start: 0, End: 0.3}
+	prev := GradedBlurBand()
+	t.Cleanup(func() { SetGradedBlurBand(prev) })
+	for _, band := range []bool{true, false} {
+		t.Run(fmt.Sprintf("band=%v", band), func(t *testing.T) {
+			SetGradedBlurBand(band)
+			painted := 0
+			page := func(c *Context) {
+				Column(c).Fill().Background(gradedBlurPaper).Children(func() {
+					body := Column(c).Height(240).FillWidth().GradedBlur(6, g)
+					body.Children(func() {
+						// The band is the top 30% of the body, 72 DIPs: the
+						// box runs from 60 to 84, in the band's reach and
+						// out of it.
+						Box(c).Height(60).FillWidth()
+						Box(c).Height(24).FillWidth().Background(RGB(32, 32, 32)).
+							Draw(func(p *Painter, r Rect) { painted++ })
+					})
+				})
+			}
+			tt := NewTester(page, 200, 300)
+			tt.Frame()
+			painted = 0
+			tt.Frame()
+			if painted != 1 {
+				t.Fatalf("the child painted %d times in a frame, want once", painted)
+			}
+		})
+	}
+}
+
+// TestGradedBlurBandIsTheOnlyBlurredRegion pins where the blur reads and
+// draws: every image drawn blurred is the band grown by the blur's reach,
+// never the element's layer, and the element's children are not painted
+// into the frame again, so the rest of the box draws sharp from the layer.
+func TestGradedBlurBandIsTheOnlyBlurredRegion(t *testing.T) {
+	g := LinearGradient{Angle: 180, From: RGB(0, 0, 0), To: Transparent, Start: 0, End: 0.3}
+	const w, h, blur = 320, 400, 6
+	prev := GradedBlurBand()
+	SetGradedBlurBand(true)
+	t.Cleanup(func() { SetGradedBlurBand(prev) })
+	tt := NewTester(gradedBlurScene(g), w, h)
+	tt.Frame()
+	scale := tt.h.scale
+	band, _, ok := gradedBlurBandRects(g, Rect{X: 0, Y: 0, W: w, H: h}, scale)
+	if !ok {
+		t.Fatal("no band")
+	}
+	const reach = 3 * blur
+	bandLayer := Rect{band.X - reach, band.Y - reach, band.W + 2*reach, band.H + 2*reach}
+	_, _, bw, bh := pixelArea(bandLayer, scale)
+	var blurred, blurredArea int
+	for _, s := range append([]*scene.Scene{&tt.rt.scene}, canvasScenes(&tt.rt.scene)...) {
+		for i := range s.Ops {
+			op := &s.Ops[i]
+			if op.Kind != scene.OpImage || op.Blur <= 0 {
+				continue
+			}
+			blurred++
+			if op.Rect.W > float32(bw) || op.Rect.H > float32(bh) {
+				t.Fatalf("a blurred image covers %.0f×%.0f, want at most %d×%d: the band and the blur's reach",
+					op.Rect.W, op.Rect.H, bw, bh)
+			}
+			blurredArea += int(op.Rect.W * op.Rect.H)
+		}
+	}
+	if blurred == 0 {
+		t.Fatal("nothing was blurred")
+	}
+	if want := bw * bh * (GradedBlurLevels() - 1); blurredArea > want {
+		t.Fatalf("the levels blur %d pixels, want at most %d: the band's layer per level", blurredArea, want)
+	}
+	// The children's rules are in the element's layer, not painted into
+	// the frame again.
+	rules := func(s *scene.Scene) (n int) {
+		for i := range s.Ops {
+			if op := &s.Ops[i]; op.Kind == scene.OpFill && op.Color == RGB(32, 32, 32).scene() {
+				n++
+			}
+		}
+		return n
+	}
+	if n := rules(&tt.rt.scene); n != 0 {
+		t.Fatalf("the frame paints %d of the element's rules itself, want none: the rest draws from its layer", n)
+	}
+	inLayer := 0
+	for _, s := range canvasScenes(&tt.rt.scene) {
+		inLayer += rules(s)
+	}
+	if inLayer == 0 {
+		t.Fatal("no layer holds the element's rules")
+	}
+	// The frame reaches the renderer with about the ops of the
+	// whole-element path, not one per child: the children are in the
+	// layer. An element painted again as it is (v0.10.0-muse.2's band)
+	// would put each of them among the frame's own draws.
+	draws := func(band bool) int {
+		prev := GradedBlurBand()
+		SetGradedBlurBand(band)
+		t.Cleanup(func() { SetGradedBlurBand(prev) })
+		tt := NewTester(gradedBlurScene(g), w, h)
+		tt.Frame()
+		n := 0
+		for i := range tt.rt.scene.Ops {
+			switch op := &tt.rt.scene.Ops[i]; op.Kind {
+			case scene.OpFill, scene.OpImage, scene.OpGlyphs, scene.OpShadow, scene.OpHole:
+				n++
+			}
+		}
+		return n
+	}
+	bandDraws, wholeDraws := draws(true), draws(false)
+	if bandDraws > wholeDraws+2 {
+		t.Fatalf("the band draws %d ops into the frame, want at most %d: the whole element's, and the band's image",
+			bandDraws, wholeDraws+2)
+	}
+}
+
+// TestGradedBlurBandKeepsThePixelsAtScale is the band's promise at the
+// density a window draws at: one flattened layer, with the band composited
+// from it and the rest drawn sharp from it, shows the same page as
+// grading the whole element, within the tolerance the app's own test takes
+// (max 2/255, under one percent of the pixels). The band's blur is read
+// from the band's layer rather than the element's, whose down-sampling
+// starts elsewhere, as v0.10.0-muse.2 did: the page here has more edges in
+// its band than the app's, so it shows more of them.
+func TestGradedBlurBandKeepsThePixelsAtScale(t *testing.T) {
+	g := LinearGradient{Angle: 180, From: RGB(0, 0, 0), To: Transparent, Start: 0, End: 0.3}
+	const w, h = 460, 340
+	frame := func(band bool) *image.RGBA {
+		prev := GradedBlurBand()
+		SetGradedBlurBand(band)
+		t.Cleanup(func() { SetGradedBlurBand(prev) })
+		tt := NewTester(gradedBlurScene(g), w, h)
+		tt.SetScale(2)
+		tt.Frame()
+		return tt.Image()
+	}
+	on, off := frame(true), frame(false)
+	maxDiff, differing := diffPixels(on, off)
+	t.Logf("band on/off at 2x: %d of %d pixels differ (%.3f%%), max %d/255",
+		differing, w*h*4, 100*float64(differing)/float64(w*h*4), maxDiff)
+	if maxDiff > 2 || differing > w*h*4/100 {
+		t.Fatalf("the band changed %d pixels (%.3f%%), by up to %d/255, want at most 2/255 and 1%%",
+			differing, 100*float64(differing)/float64(w*h*4), maxDiff)
+	}
+}
+
+// TestGradedBlurBandDirections is the band on each axis: a gradient that
+// shows at the top, the right, the left or the bottom of the element
+// grades the same pixels whether the band is composited from the
+// element's one layer or the whole element is flattened and graded.
+func TestGradedBlurBandDirections(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		g    LinearGradient
+	}{
+		{"top", LinearGradient{Angle: 180, From: RGB(0, 0, 0), To: Transparent, Start: 0, End: 0.3}},
+		{"bottom", LinearGradient{Angle: 0, From: RGB(0, 0, 0), To: Transparent, Start: 0, End: 0.3}},
+		{"right", LinearGradient{Angle: 90, From: RGB(0, 0, 0), To: Transparent, Start: 0, End: 0.3}},
+		{"left", LinearGradient{Angle: 270, From: RGB(0, 0, 0), To: Transparent, Start: 0, End: 0.3}},
+		{"inside", LinearGradient{Angle: 180, From: Transparent, To: RGB(0, 0, 0), Start: 0.4, End: 0.9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			on := gradedBlurFrame(t, gradedBlurScene(tc.g), 320, 240, true)
+			off := gradedBlurFrame(t, gradedBlurScene(tc.g), 320, 240, false)
+			if maxDiff, differing := diffPixels(on, off); maxDiff > 2 || differing > 320*240/100 {
+				t.Fatalf("the band changed %d pixels, by up to %d/255", differing, maxDiff)
+			}
+		})
 	}
 }
