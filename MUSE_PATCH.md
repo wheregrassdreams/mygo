@@ -63,14 +63,15 @@ matched across tags; `ui.SetGradedBlurBand`/`ui.GradedBlurBand` and
 
 Measured on the collection home (30 cards, 900×680, scale 2, one CPU, a
 whole-window software raster, 40 samples after 5 warm frames, CPU time p50,
-median of three interleaved runs): `v0.10.0-muse.1` 249 ms,
-`v0.10.0-muse.2` 166 ms, `v0.10.0-muse.3` 80 ms; the no-graded-blur control is
-21 ms. In the same harness the frame's draw ops go from 211 at `muse.2` back
-to 22 at `muse.3` (`muse.1` 17), and the renderer's instances/batches from
-3526/264 (`muse.2`) back to 28/9 (`muse.1` 27/8). The home's pixels are
-identical between `muse.1` and `muse.3` at scroll 10; band on/off at
-900×680 and 1600×1000, scroll 1/60/200, differs in 0 of 612,000 and 0 of
-1,600,000 pixels (`muse.2` differed in 0.16–0.24%, max 2/255).
+median of six interleaved runs at scroll 10): `v0.10.0-muse.1` 244 ms,
+`v0.10.0-muse.2` 163 ms, `v0.10.0-muse.3` 78 ms; the no-graded-blur control is
+19 ms. At scroll 60 they are 253, 172 and 90 ms. In the same harness the
+frame's draw ops go from 211 at `muse.2` back to 22 at `muse.3` (`muse.1` 17),
+and the renderer's instances/batches from 3526/264 (`muse.2`) back to 28/9
+(`muse.1` 27/8). The home's pixels are identical between `muse.1` and
+`muse.3` at scroll 10; band on/off at 900×680 and 1600×1000, scroll 1/60/200,
+differs in 0 of 612,000 and 0 of 1,600,000 pixels (`muse.2` differed in
+0.16–0.24%, max 2/255).
 
 | commit | patch | bucket |
 | --- | --- | --- |
