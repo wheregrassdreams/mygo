@@ -331,7 +331,15 @@ func (p *Painter) element(e *node) {
 			return
 		}
 	}
-	if p.paintEffect(e) {
+	// A graded blur whose gradient shows in a band of the element paints
+	// the band through its layer, and the rest as it is, so that each
+	// pixel is painted once and the layer holds only what the blur reads
+	// (GradedBlurBand). The band and the rest split the box on whole
+	// pixels, so neither paints over the other.
+	band, outside, banded := p.gradedBand(e)
+	if banded {
+		banded = p.paintEffectArea(e, &band)
+	} else if p.paintEffect(e) {
 		return
 	}
 	// Faded with what is inside it, it paints as a group (paintGroup), or
@@ -391,6 +399,40 @@ func (p *Painter) element(e *node) {
 	if !own && e.kind == kindText && e.first != nil {
 		own = p.inlineVisible(e)
 	}
+	if banded {
+		// The band painted through its layer; the rest of the element
+		// paints as it is, in the parts of its box the band leaves, cut
+		// so that the two meet once.
+		for _, r := range outside {
+			if r.W <= 0 || r.H <= 0 {
+				continue
+			}
+			// popClip leaves the painter's clip at the part's edge: put it
+			// back, so the siblings painted after the element keep the clip
+			// they were given, as they do after any other element.
+			savedClip := p.clip
+			p.pushClip(r, [4]float32{})
+			p.paintBody(e, box, own, borderOver)
+			p.popClip()
+			p.clip = savedClip
+		}
+	} else {
+		p.paintBody(e, box, own, borderOver)
+	}
+	p.opacity = saved
+	if grouped {
+		checkFlat(p, e, flat)
+	}
+	p.opaque, p.under = savedOpaque, p.under[:under]
+}
+
+// paintBody paints e's own content, its children, its scrollbars and its
+// ring, within p's clip: what element paints once its effect, or the band
+// a graded blur paints, has left the rest of the box to it. box is e's box,
+// own tells that some of the box shows, and borderOver that its border
+// paints over what it clips.
+func (p *Painter) paintBody(e *node, box Rect, own, borderOver bool) {
+	clips := e.flags&(flagClipX|flagClipY|flagScrollX|flagScrollY) != 0
 	if own {
 		for _, sh := range e.shadows {
 			if !sh.inset {
@@ -515,11 +557,6 @@ func (p *Painter) element(e *node) {
 	if own && e.kind != kindInput && e.ringShown() {
 		p.focusRingOf(e, box, e.radius)
 	}
-	p.opacity = saved
-	if grouped {
-		checkFlat(p, e, flat)
-	}
-	p.opaque, p.under = savedOpaque, p.under[:under]
 }
 
 // translates reports whether m only moves what it transforms.

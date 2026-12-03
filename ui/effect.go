@@ -65,7 +65,15 @@ func layerSide(n int) int {
 // whether it did: e's subtree rendered into its state's canvas, then the
 // effect over its box, or the canvas blurred. It paints nothing of e
 // outside p's clip.
-func (p *Painter) paintEffect(e *node) bool {
+func (p *Painter) paintEffect(e *node) bool { return p.paintEffectArea(e, nil) }
+
+// paintEffectArea is paintEffect with the area a graded blur paints:
+// band, when not nil, is the slab of e's box its gradient shows in, which
+// the layer holds grown by the blur's reach, and which the composite is
+// cut to again; the rest of the box is then painted as it is
+// (paintBody) rather than through the layer. A nil band paints the
+// whole box through the layer, as paintEffect always did.
+func (p *Painter) paintEffectArea(e *node, band *Rect) bool {
 	if e.effect == nil && e.blur <= 0 && e.cache == nil || e.effecting {
 		return false
 	}
@@ -87,10 +95,23 @@ func (p *Painter) paintEffect(e *node) bool {
 		// shows; but a kept layer holds what it holds wherever it shows,
 		// so as not to be drawn again as it moves.
 		view = grown(p.clipIn(e))
+		if band != nil {
+			// The band's layer holds what shows of the band, grown by the
+			// blur's reach: the blur reads past the band, which the
+			// composite then cuts away. What the element paints beyond the
+			// band is not the layer's business; it paints as it is.
+			content = intersect(*band, p.clipIn(e))
+			if content.W <= 0 || content.H <= 0 {
+				return true // nothing of the band shows
+			}
+			view = grown(content)
+		}
 		if e.cache != nil {
 			content, view = e.cache.area(e), everywhere
 		}
-		content = p.inkArea(e, content)
+		if band == nil {
+			content = p.inkArea(e, content)
+		}
 	}
 	from := grown(content)
 	if box.W <= 0 || box.H <= 0 || !p.visible(from, 4) {
@@ -121,6 +142,13 @@ func (p *Painter) paintEffect(e *node) bool {
 		} else {
 			cv.drawPart(p, s, w, h, render)
 		}
+		if band != nil {
+			// The layer holds the band and the blur's reach, no more:
+			// what the element paints past it is cut here, and paints as
+			// it is outside the band.
+			p.keepInk(e, cv, x0, y0, ls)
+			break
+		}
 		if e.effect != nil || again {
 			break
 		}
@@ -139,7 +167,7 @@ func (p *Painter) paintEffect(e *node) bool {
 		return true
 	}
 	if e.blurMask != nil && e.blur > 0 {
-		p.layerGradedBlur(e, cv, x0, y0, w, h, p.opacity*e.fade(), e.blur*s, *e.blurMask)
+		p.layerGradedBlur(e, cv, x0, y0, w, h, p.opacity*e.fade(), e.blur*s, *e.blurMask, GradedBlurLevels(), band)
 		return true
 	}
 	// The canvas, blurred unless kept alone, in its pixels, where it was
@@ -148,20 +176,22 @@ func (p *Painter) paintEffect(e *node) bool {
 	return true
 }
 
-// gradedBlurLevels is how many blurs a graded blur blends: the sharp
-// content, then 3/4, 1/2 and 1/4 of its sigma, each drawn where the mask is
-// more opaque than the one before, so one cross-fades into the next.
-const gradedBlurLevels = 4
-
 // layerGradedBlur draws e's layer as GradedBlur asks: the content into a
 // second canvas once per blur level, each level masked to the part of g
 // where its blur shows, then that canvas once, with e's opacity and mask.
+// levels is how many blurs the levels blend, the sharp content among them
+// (GradedBlurLevels): the sharp content, then its sigma at half and whole,
+// or at thirds too for four.
 //
 // The levels composite into a canvas of their own rather than onto p, so
 // that the element's fade and mask apply to the result once: drawn one by
 // one onto p, each would fade what is under it again, and a translucent
 // window would show the content's edges through a haze of them.
-func (p *Painter) layerGradedBlur(e *node, cv *Canvas, x0, y0 float32, w, h int, opacity, blur float32, g LinearGradient) {
+//
+// band, when not nil, is the part of e's box the composite paints: the
+// layer holds the band grown by the blur's reach, and what the blur read
+// past the band is cut away here, so that band and rest meet once.
+func (p *Painter) layerGradedBlur(e *node, cv *Canvas, x0, y0 float32, w, h int, opacity, blur float32, g LinearGradient, levels int, band *Rect) {
 	s := p.scale
 	dst := e.st.blurLayer
 	switch {
@@ -178,28 +208,39 @@ func (p *Painter) layerGradedBlur(e *node, cv *Canvas, x0, y0 float32, w, h int,
 	box := Rect{X: e.x - x0/s, Y: e.y - y0/s, W: e.w, H: e.h}
 	dst.drawPart(p, s, w, h, func(cp *Painter) {
 		cp.layerOp(cv, 0, 0, w, h, 1, 0, 1, false)
-		for i := 1; i < gradedBlurLevels; i++ {
-			t := float32(i) / float32(gradedBlurLevels-1)
+		for i := 1; i < levels; i++ {
+			t := float32(i) / float32(levels-1)
 			op := scene.Op{Kind: scene.OpPushClip, Rect: cp.snap(box)}
-			cp.gradient(&op, blurBand(g, t))
+			cp.gradient(&op, blurBand(g, t, levels))
 			cp.add(op)
 			cp.layerOp(cv, 0, 0, w, h, 1, blur*t, 1, false)
 			cp.add(scene.Op{Kind: scene.OpPopClip})
 		}
 	})
+	if band != nil {
+		// The band alone shows: what the layer read past it, for the blur,
+		// is cut here, and the rest of the element paints as it is.
+		savedClip := p.clip
+		p.pushClip(*band, [4]float32{})
+		p.layerOp(dst, x0, y0, w, h, opacity, 0, 1, false)
+		p.popClip()
+		p.clip = savedClip
+		return
+	}
 	p.layerOp(dst, x0, y0, w, h, opacity, 0, 1, false)
 }
 
 // blurBand returns g with its alpha made the band where t of a graded
 // blur's sigma shows: none below the band, all above it, blended across
-// it, as a step of the blur that the levels cross-fade over.
-func blurBand(g LinearGradient, t float32) LinearGradient {
+// it, as a step of the blur that the levels cross-fade over. levels is how
+// many blurs the graded blur blends.
+func blurBand(g LinearGradient, t float32, levels int) LinearGradient {
 	a0, a1 := float32(g.From.A)/255, float32(g.To.A)/255
 	start, end := g.Start, g.End
 	if start == 0 && end == 0 {
 		end = 1
 	}
-	d := float32(0.5) / float32(gradedBlurLevels-1)
+	d := float32(0.5) / float32(levels-1)
 	band := LinearGradient{Angle: g.Angle}
 	if a1 == a0 {
 		// The mask is one alpha: the blur is not graded.

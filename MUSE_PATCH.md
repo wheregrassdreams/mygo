@@ -23,6 +23,32 @@ new because the base is.
 | `28ae2e1d` | linear gradient clip masks evaluated in the fragment shader | fork-bound: GPU shader masks |
 | `696852ef` (`9272aba0`, `d7c0b5dd` tests) | rounded and `Stops` clip masks evaluated in the shader | fork-bound: GPU shader masks |
 
+## Patches on `perf/graded-blur-band` (not tagged)
+
+`GradedBlur` used to flatten the whole element into a canvas and blur all of
+it. On this branch it flattens only the band its gradient shows in, grown by
+the blur's reach, and paints the rest of the element as it is, so that a page
+taller than the window pays the blur of its edge rather than of its whole
+body: the two paints split the element's box on whole pixels, and no pixel is
+drawn twice. A gradient off an axis, one with stops, and an element that a
+fade, opacity, a `Cache` or a web view takes keep the whole-element path, as
+does `MYGO_GRADED_BLUR_BAND=0`.
+
+Two switches ride with it, read from the environment once at start and
+settable while painting: `MYGO_GRADED_BLUR_BAND` (`0`, `false`, `off` or `no`
+paints the whole element, as before), and `MYGO_GRADED_BLUR_LEVELS` (how many
+blurs a graded blur blends, the sharp content among them, 2 to 4, 3 by
+default). `ui.SetGradedBlurBand`/`ui.GradedBlurBand` and
+`ui.SetGradedBlurLevels`/`ui.GradedBlurLevels` are the same two at runtime.
+
+| commit | patch | bucket |
+| --- | --- | --- |
+| `perf/graded-blur-band` | `GradedBlur`: paint its band, and paint the rest as it is, with the band and the levels' switches | plugin/app-side |
+
+It leaves for the app to keep, as the graded blur itself does: the band is
+how the blur should paint, and the switches are for measuring it and for
+falling back until the app no longer needs them.
+
 Nine commits, 23 files, 1203 added / 34 removed lines of hand-written code
 outside the three generated libraries. `f7daacdf` (`cmd/edgeplay`, the window
 for judging the graded blur) is local tooling and is not carried on this
