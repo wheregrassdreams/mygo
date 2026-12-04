@@ -1359,6 +1359,14 @@ func (p *blockParser) mathStart(container *int) bool {
 		done = true
 		body = body[:j]
 	}
+	// In a finished Markdown source an unmatched opener is ordinary escaped
+	// text, as CommonMark specifies for `\[`. Streaming documents may keep
+	// that block open while more input arrives; for a complete parse, require
+	// a matching close somewhere in the remaining source before reserving the
+	// lines as display math.
+	if !done && close == `\]` && !p.d.streaming && !strings.Contains(p.d.src[p.lineStart+len(p.ln):], close) {
+		return false
+	}
 	start := p.lineStart + p.firstNonspace
 	m := p.addChild(*container, MathBlock, start)
 	b := &p.d.blocks[m]
