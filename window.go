@@ -114,6 +114,10 @@ type WindowOptions struct {
 	// hidden title bar (macOS): the top-left corner of the close button
 	// goes this far from the top-left corner of the window.
 	TrafficLightPosition *Point
+	// TrafficLightCentreY centres the window controls on a line, whatever
+	// height the running system's buttons have; it wins over
+	// TrafficLightPosition.Y when both are set.
+	TrafficLightCentreY float64
 	// TitleBarHeight is the height of the title bar that the page of a
 	// window with a hidden title bar draws (Linux, Windows): the window
 	// controls fill it on Windows and are centered in it on Linux. Zero is
@@ -800,6 +804,7 @@ func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 	}
 	if o.TrafficLightPosition != nil {
 		p.TrafficLightPosition = &platform.Point{X: o.TrafficLightPosition.X, Y: o.TrafficLightPosition.Y}
+		p.TrafficLightCentreY = o.TrafficLightCentreY
 	}
 	if o.Parent != nil && o.Parent.native != nil {
 		p.Parent = o.Parent.native

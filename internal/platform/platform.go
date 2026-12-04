@@ -441,6 +441,9 @@ type WindowOptions struct {
 	// which the page draws itself: TitleBar is then zero.
 	HideWindowButtons    bool
 	TrafficLightPosition *Point
+	// TrafficLightCentreY, when set, centres the buttons on this y instead of
+	// taking Y as their top edge.
+	TrafficLightCentreY float64
 	Vibrancy             string
 	// VibrancyTint tints the material, where the platform's material takes
 	// one (macOS 26's Liquid Glass): nil for none.

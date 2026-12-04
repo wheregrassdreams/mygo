@@ -134,6 +134,8 @@ type window struct {
 	closed        bool
 	sheet         bool
 	trafficLights *platform.Point
+	// trafficLightCentreY centres the buttons on a line when it is positive.
+	trafficLightCentreY float64
 	// surface shows the content MyGo draws, in place of the web view.
 	surface *surface
 	// webViews are the web views under the surface (webview.go), and host
@@ -180,7 +182,7 @@ type window struct {
 }
 
 func (b *Backend) NewWindow(o *platform.WindowOptions, h platform.WindowHandler) (platform.Window, error) {
-	w := &window{b: b, h: h, opts: o, trafficLights: o.TrafficLightPosition, downloads: map[id][2]string{}}
+	w := &window{b: b, h: h, opts: o, trafficLights: o.TrafficLightPosition, trafficLightCentreY: o.TrafficLightCentreY, downloads: map[id][2]string{}}
 	if p, ok := o.Parent.(*window); ok && p != nil {
 		w.parent = p
 	}
@@ -1658,7 +1660,15 @@ func (w *window) layoutTrafficLights() {
 		return
 	}
 	btnFrame := msgRect(closeBtn, sel("frame"))
-	height := btnFrame.Size.Height + 2*float64(p.Y)
+	// A window that asks for a centre line gets the buttons centred on it,
+	// whatever height the running style gives them: the light design changed
+	// with the SDK, and a top offset tuned for one of them is wrong on the
+	// other.
+	y := float64(p.Y)
+	if w.trafficLightCentreY > 0 {
+		y = w.trafficLightCentreY - btnFrame.Size.Height/2
+	}
+	height := btnFrame.Size.Height + 2*y
 	winFrame := msgRect(w.win, sel("frame"))
 	cf := msgRect(container, sel("frame"))
 	cf.Size.Height = height
@@ -1669,7 +1679,7 @@ func (w *window) layoutTrafficLights() {
 	gap := msgRect(mini, sel("frame")).Origin.X - btnFrame.Origin.X
 	for i := uintptr(0); i < 3; i++ {
 		btn := send(w.win, "standardWindowButton:", i)
-		msgSetPoint(btn, sel("setFrameOrigin:"), NSPoint{float64(p.X) + float64(i)*gap, float64(p.Y)})
+		msgSetPoint(btn, sel("setFrameOrigin:"), NSPoint{float64(p.X) + float64(i)*gap, y})
 	}
 }
 
