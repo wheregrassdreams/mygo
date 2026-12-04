@@ -26,7 +26,6 @@ struct Inst {
 	float4 params;				   // kind, dashed or grayscale, sigma or paint, opacity
 	float4 transform0, transform1; // local-to-frame rows, AA and clip-mask flags
 	float4 transform2;             // the projective row's g and h
-	float4 mask;                   // a shader-evaluated clip mask, which this shader does not read: the buffer's layout
 };
 
 // The color and, for dual-source blending, the source's alpha of each

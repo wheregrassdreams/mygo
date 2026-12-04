@@ -286,11 +286,99 @@ func TestTrimDrawables(t *testing.T) {
 		if !r.trimmed {
 			t.Error("idle trim did not shrink the drawables")
 		}
+		// The presenter fetched a drawable of the new size, which has the
+		// layer let go of those of the old one (#2040).
+		if d := r.pre.take(); d == 0 {
+			t.Error("trimming fetched no drawable of the new size")
+		} else {
+			tex := send(d, "texture")
+			if w, h := int(send(tex, "width")), int(send(tex, "height")); w != 1 || h != 1 {
+				t.Errorf("trimming fetched a drawable of %d×%d, want 1×1", w, h)
+			}
+			send(d, "release")
+		}
 		r.fit(800, 600, 1)
 		if r.trimmed {
 			t.Error("next frame did not restore the drawables")
 		}
 	})
+}
+
+// TestOccludedTrim checks that a window nothing of which shows gives back
+// its drawables occludedTrimAfter after its last frame, rather than
+// trimAfter, and has nothing more to give back once it did (#2040).
+func TestOccludedTrim(t *testing.T) {
+	if err := load(); err != nil {
+		t.Skip("no Metal:", err)
+	}
+	var layer id
+	pool(func() { layer = send(class("CALayer"), "new") })
+	if layer == 0 {
+		t.Skip("no Core Animation")
+	}
+	defer pool(func() { release(&layer) })
+	r, err := New(uintptr(layer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Release()
+	pool(func() { r.fit(800, 600, 1) })
+	// armed reports whether the trim fires after from the time between
+	// before and now.
+	armed := func(before time.Time, after time.Duration) bool {
+		return r.trimArmed && !r.trimAt.Before(before.Add(after)) && !r.trimAt.After(time.Now().Add(after))
+	}
+	before := time.Now()
+	r.lastRender = before
+	r.armTrim()
+	if !armed(before, trimAfter) {
+		t.Errorf("a window that shows trims in %v, want %v", r.trimAt.Sub(before), trimAfter)
+	}
+	before = time.Now()
+	r.SetOccluded(true)
+	if !armed(before, occludedTrimAfter) {
+		t.Errorf("out of sight, the trim fires in %v, want %v", r.trimAt.Sub(before), occludedTrimAfter)
+	}
+	r.lastRender = time.Now().Add(-time.Hour)
+	r.trimIfIdle()
+	if !r.trimmed {
+		t.Fatal("a window out of sight kept its drawables")
+	}
+	// Trimmed, it has nothing to give back until it draws again.
+	r.SetOccluded(false)
+	r.SetOccluded(true)
+	if r.trimArmed {
+		t.Error("a window trimmed armed its trim again as it went out of sight")
+	}
+	r.pre.drain()
+	pool(func() { r.fit(800, 600, 1) })
+	if r.trimmed {
+		t.Error("the next frame did not make the drawables again")
+	}
+}
+
+func TestTrimWait(t *testing.T) {
+	for _, c := range []struct {
+		since          time.Duration
+		occluded, busy bool
+		want           time.Duration
+	}{
+		{0, false, false, trimAfter},
+		{time.Second, false, false, trimAfter - time.Second},
+		{trimAfter, false, false, 0},
+		{0, true, false, occludedTrimAfter},
+		{occludedTrimAfter, true, false, 0},
+		{time.Second, true, false, 0},
+		// A frame waiting for its drawable, or a fetch in flight, puts
+		// the trim off.
+		{trimAfter, false, true, occludedTrimAfter},
+		{time.Second, true, true, occludedTrimAfter},
+		{100 * time.Millisecond, true, true, occludedTrimAfter - 100*time.Millisecond},
+	} {
+		if got := trimWait(c.since, c.occluded, c.busy); got != c.want {
+			t.Errorf("trimWait(%v, occluded %v, busy %v) = %v, want %v", c.since, c.occluded, c.busy, got, c.want)
+		}
+	}
 }
 
 // TestChangedSince checks what frames drawn in memory copy into the
@@ -925,9 +1013,6 @@ func TestMatchesTheUpstreamShader(t *testing.T) {
 	}
 	defer ref.Release()
 	ref.source = upstreamShader
-	// The upstream shader does not evaluate a clip mask in its fragment
-	// function: the builder must not ask it to (see gpu.Builder.ShaderMasks).
-	ref.b.ShaderMasks = false
 	ref.b.Opaque, ref.b.NoCull, ref.b.NoShadowSplit, ref.b.NoRingSplit, ref.b.NoClasses, ref.b.NoClipSkip = false, true, true, true, true, true
 	for _, wide := range []bool{false, true} {
 		if wide && !(r.SetWide(true) && ref.SetWide(true)) {
@@ -942,60 +1027,6 @@ func TestMatchesTheUpstreamShader(t *testing.T) {
 			if d := differing(got, want); d != 0 {
 				t.Errorf("%s wide=%v: %d bytes differ from the upstream shader", c.Name, wide, d)
 			}
-		}
-	}
-}
-
-// TestShaderClipMasksDrawTheSamePixels draws a scene of the masks the
-// builder evaluates in the fragment shader (a scroll body's edge fade, a
-// card preview's fade, the two nested, rounded clips whose corners reach
-// the scissor, and the empty state's gradient of stops) as the CPU
-// rasterized masks the renderer drew before, and requires the same bytes:
-// the shader computes each mask's alpha and its 8-bit level as
-// raster.ClipMask does. The shader path must rasterize none of them.
-func TestShaderClipMasksDrawTheSamePixels(t *testing.T) {
-	// A renderer each way, so neither finds the other's masks cached:
-	// what the shader path rasterizes is what it needs.
-	render := func(s *scene.Scene, shader bool) (pix []byte, masks, samples, evaluated int) {
-		r, err := newRenderer()
-		if err != nil {
-			unavailable(t, err)
-		}
-		defer r.Release()
-		r.b.ShaderMasks = shader
-		pix = renderRaw(t, r, s, false)
-		for i := range r.b.Instances {
-			if r.b.Instances[i].Transform1[3] == 4 {
-				evaluated++
-			}
-		}
-		return pix, r.b.Masks, r.b.MaskSamples, evaluated
-	}
-	for _, c := range []struct {
-		name string
-		s    *scene.Scene
-		none bool // whether every mask of the scene can be evaluated
-	}{
-		{"shader masks", gputest.ShaderMaskScene(), true},
-		{"masked clips", gputest.MaskedClipScene(), false},
-	} {
-		want, rasterized, rasterSamples, _ := render(c.s, false)
-		got, shader, shaderSamples, evaluated := render(c.s, true)
-		if d := differing(got, want); d != 0 {
-			t.Errorf("%s: %d bytes differ from the rasterized masks", c.name, d)
-		}
-		if rasterized == 0 || rasterSamples == 0 {
-			t.Errorf("%s: no mask was rasterized and sampled to compare", c.name)
-		}
-		if c.none && (shader != 0 || shaderSamples != 0) {
-			t.Errorf("%s: the shader path rasterized %d masks and sampled %d of them, want none", c.name, shader, shaderSamples)
-		}
-		if shader >= rasterized || shaderSamples >= rasterSamples {
-			t.Errorf("%s: the shader path rasterized %d masks and sampled %d, against %d and %d without",
-				c.name, shader, shaderSamples, rasterized, rasterSamples)
-		}
-		if evaluated == 0 {
-			t.Errorf("%s: no instance evaluated its mask in the shader", c.name)
 		}
 	}
 }

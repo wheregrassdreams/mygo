@@ -5,7 +5,6 @@ import (
 	"image"
 	"math"
 	"slices"
-	"time"
 
 	"github.com/egoist/mygo/internal/raster"
 	"github.com/egoist/mygo/internal/scene"
@@ -62,17 +61,6 @@ func (b *Builder) prepare(in *Instance, m scene.Affine, c *clip) bool {
 			return true
 		}
 	}
-	// An effect's own fragment function has no way to evaluate the mask
-	// (it takes shader.metal's head only), so its instances keep the
-	// texture.
-	if c.shader && in.Params[0] != 6 {
-		// The fragment shader evaluates the mask's rounded clip and
-		// gradients where the clips leave the scissor whole (shaderMaskOf),
-		// rounding their product to 8 bits as raster.ClipMask does: the
-		// pixels are the ones the mask texture gave, without rasterizing it.
-		b.shaderMask(in, c)
-		return true
-	}
 	// A hard clip sharing the drawing's coordinates is cheap to evaluate in
 	// the fragment shader. Keep the rounded ancestor's mask stationary even
 	// when a text input or custom clipped drawing moves within it. Drawing
@@ -98,7 +86,6 @@ func (b *Builder) prepare(in *Instance, m scene.Affine, c *clip) bool {
 			in.Clip[0], in.Clip[1] = in.Clip[0]+dx, in.Clip[1]+dy
 			in.ClipRadii = areaRect(parent.maskArea)
 			in.Transform1[3] = 2
-			b.MaskSamples++
 			return true
 		}
 	}
@@ -109,7 +96,6 @@ func (b *Builder) prepare(in *Instance, m scene.Affine, c *clip) bool {
 	in.Clip = areaRect(c.maskArea)
 	in.ClipRadii = [4]float32{}
 	in.Transform1[3] = 1
-	b.MaskSamples++
 	return true
 }
 
@@ -257,189 +243,6 @@ func intersectAnalyticClip(c clip, hard scene.Rect) (clip, bool) {
 	return c, true
 }
 
-// shaderMaskGradients is how many gradients a clip mask the fragment
-// shader evaluates holds (Builder.MaskParams).
-const shaderMaskGradients = 2
-
-// shaderMaskStride is how many float4s one clip mask's data takes in
-// Builder.MaskParams.
-const shaderMaskStride = 7
-
-// The float4s of one clip mask in Builder.MaskParams, as the shader's
-// MaskInst reads them.
-const (
-	// shaderMaskRect and shaderMaskRadii are the rounded clip whose
-	// corners the scissor reaches into, when there is one: its rectangle
-	// and its corner radii (scene.Corners).
-	shaderMaskRect = iota
-	shaderMaskRadii
-	// shaderMaskGrad0 and shaderMaskGrad1 are the gradients' start and
-	// end points, in frame pixels, in the clips' order.
-	shaderMaskGrad0
-	shaderMaskGrad1
-	// shaderMaskAlphas are the linear gradients' alphas at their ends, a
-	// pair each, 0 or 1.
-	shaderMaskAlphas
-	// shaderMaskStops are the gradients' stops: the first's index and how
-	// many, a pair each, 0 for a linear gradient of two colors.
-	shaderMaskStops
-	// shaderMaskFlags are whether a rounded clip is evaluated, how many
-	// gradients there are, and how many of them come before the rounded
-	// clip: the order the CPU multiplies the clips' coverage in.
-	shaderMaskFlags
-)
-
-// shaderMaskOf adds to b.MaskParams the data of the clip mask of shapes,
-// whose innermost clip's scissor rectangle is sc, and returns its place
-// there, when the fragment shader can evaluate the mask instead of the
-// CPU rasterizing it (see Builder.ShaderMasks); it returns -1 when it
-// cannot.
-//
-// The mask is the product, in the clips' order, of the coverage of one
-// rounded clip whose corners the scissor reaches into, and of the alphas
-// of at most shaderMaskGradients axis-aligned linear gradients of two
-// colors or of stops, the 8-bit values raster.ClipMask writes. The other
-// clips must be axis-aligned whole-pixel rectangles that hold the scissor
-// whole, and the gradients' rectangles must hold it too, so that their
-// coverage is 1 everywhere the scissor draws.
-//
-// The gradients run along an axis, and a linear gradient's alphas at its
-// ends are 0 or 1, so that the shader computes exactly what the painter
-// does, without a mix's rounding: its alpha is the gradient's t, or one
-// less it. The rounded clip's coverage is raster's coverage, from the same
-// signed distance.
-func (b *Builder) shaderMaskOf(shapes []scene.ClipShape, sc Scissor) (index int, ok bool) {
-	if sc.Empty() {
-		return -1, false
-	}
-	var m [shaderMaskStride * 4]float32
-	f4 := func(i int) []float32 { return m[4*i : 4*i+4] }
-	ng, rectPos := 0, 0
-	hasRect := false
-	// The pixel centers at the scissor's corners, its sides' middles and
-	// its middle: a clip covers the whole scissor when it covers those,
-	// the region it covers whole being convex.
-	mx, my := (float32(sc.Left)+float32(sc.Right))/2, (float32(sc.Top)+float32(sc.Bottom))/2
-	corner := [9][2]float32{
-		{float32(sc.Left) + 0.5, float32(sc.Top) + 0.5},
-		{float32(sc.Right) - 0.5, float32(sc.Top) + 0.5},
-		{float32(sc.Right) - 0.5, float32(sc.Bottom) - 0.5},
-		{float32(sc.Left) + 0.5, float32(sc.Bottom) - 0.5},
-		{mx, float32(sc.Top) + 0.5},
-		{float32(sc.Right) - 0.5, my},
-		{mx, float32(sc.Bottom) - 0.5},
-		{float32(sc.Left) + 0.5, my},
-		{mx, my},
-	}
-	for i := range shapes {
-		s := &shapes[i]
-		if s.Transform.Set || s.Mask != nil {
-			return -1, false
-		}
-		if s.Paint == scene.PaintSolid {
-			whole := true
-			for _, p := range corner {
-				if c, ok := raster.ShapeCoverage(s, p[0], p[1]); !ok || c != 1 {
-					whole = false
-					break
-				}
-			}
-			if whole {
-				continue
-			}
-			// The scissor reaches into the clip's corners: the shader
-			// evaluates the rounded rectangle's coverage. Continuous
-			// corners are left to the CPU: the shader's antialiasing of
-			// their curves differs from the CPU's by a level at a few
-			// boundary pixels (as fills already show), so the mask could
-			// not be identical.
-			if hasRect || s.Continuous {
-				return -1, false
-			}
-			radii := scene.Corners(s.Rect, s.Radii, false)
-			if !hasRadii(radii) {
-				return -1, false
-			}
-			r := rect(s.Rect)
-			copy(f4(shaderMaskRect), r[:])
-			copy(f4(shaderMaskRadii), radii[:])
-			rectPos, hasRect = ng, true
-			continue
-		}
-		stops := s.Paint == scene.PaintLinearStops || s.Paint == scene.PaintLinearStopsOklab
-		if s.Paint != scene.PaintLinear && !stops || s.Radii != [4]float32{} || ng == shaderMaskGradients ||
-			!wholeRect(s.Rect) || !holdsRect(sc, s.Rect) ||
-			(s.Gradient[0] != s.Gradient[2] && s.Gradient[1] != s.Gradient[3]) {
-			return -1, false
-		}
-		g := f4(shaderMaskGrad0 + ng)
-		g[0], g[1], g[2], g[3] = s.Gradient[0], s.Gradient[1], s.Gradient[2], s.Gradient[3]
-		if stops {
-			first, n := b.addClipStops(s.Stops)
-			if n == 0 {
-				return -1, false
-			}
-			f4(shaderMaskStops)[2*ng], f4(shaderMaskStops)[2*ng+1] = first, n
-		} else {
-			if (s.Color.A != 0 && s.Color.A != 255) || (s.Color2.A != 0 && s.Color2.A != 255) {
-				return -1, false
-			}
-			f4(shaderMaskAlphas)[2*ng], f4(shaderMaskAlphas)[2*ng+1] = float32(s.Color.A)/255, float32(s.Color2.A)/255
-		}
-		ng++
-	}
-	flags := f4(shaderMaskFlags)
-	if hasRect {
-		flags[0] = 1
-	}
-	flags[1], flags[2] = float32(ng), float32(rectPos)
-	index = len(b.MaskParams) / 4
-	b.MaskParams = append(b.MaskParams, m[:]...)
-	return index, true
-}
-
-// addClipStops appends stops to b.Stops, at most scene.MaxStops of them,
-// as addStops does, and returns the first's index and their count.
-func (b *Builder) addClipStops(stops []scene.Stop) (first, n float32) {
-	stops = stops[:min(len(stops), scene.MaxStops)]
-	if len(stops) == 0 {
-		return 0, 0
-	}
-	first = float32(len(b.Stops) / 8)
-	for _, st := range stops {
-		lab := scene.Oklab(st.Color)
-		c := st.Color
-		b.Stops = append(b.Stops, float32(c.R)/255, float32(c.G)/255, float32(c.B)/255, float32(c.A)/255,
-			st.At, lab[0], lab[1], lab[2])
-	}
-	return first, float32(len(stops))
-}
-
-// shaderMask sets in to draw with the clip mask of c evaluated by the
-// fragment shader (Transform1.w 4), whose data at c.shaderMask in
-// Builder.MaskParams the shader reads.
-func (b *Builder) shaderMask(in *Instance, c *clip) {
-	in.Transform1[3] = 4
-	in.Mask = [4]float32{float32(c.shaderMask), 0, 0, 0}
-}
-
-// hasRadii reports whether any of radii is nonzero.
-func hasRadii(radii [4]float32) bool {
-	return radii[0] != 0 || radii[1] != 0 || radii[2] != 0 || radii[3] != 0
-}
-
-// wholeRect reports whether r's sides lie on whole frame pixels.
-func wholeRect(r scene.Rect) bool {
-	whole := func(v float32) bool { return v == float32(math.Trunc(float64(v))) }
-	return whole(r.X) && whole(r.Y) && whole(r.W) && whole(r.H)
-}
-
-// holdsRect reports whether the whole-pixel rectangle r holds every pixel
-// of the scissor rectangle sc.
-func holdsRect(sc Scissor, r scene.Rect) bool {
-	return sc.Left >= int32(r.X) && sc.Top >= int32(r.Y) && sc.Right <= int32(r.X+r.W) && sc.Bottom <= int32(r.Y+r.H)
-}
-
 func (b *Builder) clipTexture(c *clip, shapes []scene.ClipShape) uintptr {
 	if c.maskTexture != 0 {
 		return c.maskTexture
@@ -469,11 +272,7 @@ func (b *Builder) clipTexture(c *clip, shapes []scene.ClipShape) uintptr {
 		}
 		m := &b.maskSlots[found]
 		m.area = maskArea(area, m.image, b.stack[0].scissor)
-		start := time.Now()
 		m.image = raster.ClipMask(m.image, shapes, m.area)
-		b.MaskTime += time.Since(start)
-		b.Masks++
-		b.MaskPixels += int64(m.area.Dx() * m.area.Dy())
 		m.keep(shapes)
 	}
 	m := &b.maskSlots[found]
