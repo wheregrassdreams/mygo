@@ -478,6 +478,22 @@ func (d *Document) parse(off, end int, resync func(line int) bool) bool {
 		}
 	}
 	pos := off
+	if d.singleLine && off == 0 && end == len(d.src) {
+		// SetSingleLine's caller guarantees that src contains one logical
+		// line. Avoid searching the full line separately for both CR and LF;
+		// large opaque image destinations can be tens or hundreds of MiB.
+		lineEnd := len(src)
+		if lineEnd > 0 && src[lineEnd-1] == '\n' {
+			lineEnd--
+			if lineEnd > 0 && src[lineEnd-1] == '\r' {
+				lineEnd--
+			}
+		} else if lineEnd > 0 && src[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+		p.processLine(0, lineEnd)
+		pos = len(src)
+	}
 	// The next \n and \r, found once each, so that lines ending in one
 	// of them alone take linear time.
 	nl, cr := -1, -1

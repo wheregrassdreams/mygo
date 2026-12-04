@@ -308,6 +308,9 @@ type Document struct {
 	// SetStreaming), and tail is the block holding the end.
 	streaming bool
 	tail      int
+	// singleLine is set while SetSingleLine parses one logical line, whose
+	// end need not be searched for across the whole source.
+	singleLine bool
 	// cut is where the source parsed for display ends: text held back
 	// while streaming lies past it.
 	cut int
@@ -450,6 +453,18 @@ func (d *Document) SetStreaming(on bool) {
 	d.parseTail()
 }
 
+// SetSingleLine makes src the text of the document, parsing one logical line
+// with an optional final line ending. It is what a source that is one opaque
+// line, as a pasted image's data URL, uses: the parser need not search the
+// source for the line's end, and large payloads cost one pass rather than
+// several.
+func (d *Document) SetSingleLine(src string) {
+	was := d.singleLine
+	d.singleLine = true
+	d.Set(src)
+	d.singleLine = was
+}
+
 // Set makes src the text of the document, parsing only what changed
 // since the last: text appended to it, or else the blocks around the
 // change (see Edit).
@@ -499,7 +514,7 @@ func (d *Document) Append(text string) {
 // reserve makes room for the blocks of text, a large part of a document
 // parsed at once.
 func (d *Document) reserve(text string) {
-	if len(text) < 4096 {
+	if d.singleLine || len(text) < 4096 {
 		return
 	}
 	n := strings.Count(text, "\n")

@@ -2,14 +2,14 @@
 
 `github.com/wheregrassdreams/mygo` is upstream `github.com/egoist/mygo`
 `v0.11.1` (`a6b14439`) plus the patches below, on branch `muse/v0.11.1`,
-tagged `v0.11.1-muse.2`. Tags are published and never rewritten, so a patch
+tagged `v0.11.1-muse.3`. Tags are published and never rewritten, so a patch
 leaves by a revert commit, not by a rebase.
 
 `v0.10.0-muse.3` (upstream `v0.10.0`) and `v0.8.3-muse.7` (upstream `v0.8.3`)
 are the fallbacks: the tags the app pinned before this upgrade, and what to go
 back to if `v0.11.1` misbehaves. Neither is moved or rewritten.
 
-## Patches at `v0.11.1-muse.2`
+## Patches at `v0.11.1-muse.3`
 
 | patch | bucket |
 | --- | --- |
@@ -18,6 +18,7 @@ back to if `v0.11.1` misbehaves. Neither is moved or rewritten.
 | a hover is not a drop target (`Context.HoverSuppressed`) | PR-ready — not filed yet |
 | `Context.Drag()`; a refused drop shows `CursorNotAllowed` | PR-ready — not filed yet |
 | an unmatched `\[` in a finished source is escaped text, not a math block (`v0.11.1-muse.2`) | PR-ready — not filed yet |
+| `SetSingleLine`: parse one opaque line (a huge image's data URL) without searching the source for its end (`v0.11.1-muse.3`) | PR-ready — not filed yet |
 
 The graded blur keeps the switches of `v0.10.0-muse.3`: `MYGO_GRADED_BLUR_BAND`
 (`0`, `false`, `off` or `no` paints the whole element) and
